@@ -57,14 +57,14 @@ Agent:  crush_file → targetTokens=400 (auto-escalation)
 Real AST dependency       Last-N-days signal from       Reversible compression
 & call graph              12 keyless public sources     with exact BPE counts
 
-TS/JS via TypeScript      HN · Reddit · GitHub          7 composable algorithms
+TS/JS via TypeScript      HN · Reddit · GitHub          8 composable algorithms
 compiler API              Lobsters · Bluesky            strip · dedup · truncate
-                          Stack Overflow · Lemmy        json-min · stopwords
-Python/Go/Rust via        Dev.to · Mastodon             summarize (host LLM)
+                          Stack Overflow · Lemmy        json-min · skeleton
+Python/Go/Rust via        Dev.to · Mastodon             stopwords · summarize
 ast-grep/tree-sitter      YouTube (via Piped)
 
-Community clustering      Cross-source fusion           LRU-bounded reversible
-Cycle/hub detection       Relevance reranking           cache — get originals
+Community clustering      BM25 + rank fusion (RRF)      LRU-bounded reversible
+Cycle/hub detection       MMR diversity, themes         cache — get originals
 Mermaid/JSON export       Entity extraction             back anytime via ref
 ```
 
@@ -106,7 +106,7 @@ No API keys. No build step. `npx` fetches it on first run. For other clients see
 - **Codebase mapping** — reads files on your machine, builds the graph in memory, returns a summary. No data leaves the process.
 - **Research** — fetches a fixed list of public endpoints (HN, Reddit, GitHub, …). Only your search topic is sent to them; no auth tokens are required or stored. Results are third-party text, so MeshMind labels them as untrusted in its output.
 - **Compression** — runs in-process. To make compression reversible, the **original text is saved to disk** under `MESHMIND_HOME` (default `~/.meshmind`), unencrypted, readable only by your user (`0700`/`0600`), capped at `MESHMIND_CACHE_MAX` entries. Don't compress secrets you wouldn't want on disk.
-- **Summarization** — when `summarize: true`, your text is sent to your **own MCP client's LLM** via standard MCP sampling (the model your agent already uses). If your client doesn't support sampling, MeshMind falls back to local extractive summarization.
+- **Summarization** — `summarize: true` runs a **local** extractive summarizer; nothing leaves the process. Only if you also pass `summarizer: "host"` is the text sent to your **own MCP client's LLM** via MCP sampling (the model your agent already uses). Sampling is deprecated in the 2026-07-28 MCP spec, so it is opt-in and falls back to local when the client doesn't support it.
 
 Codebase scans skip `.env` files, key/credential-shaped filenames, `node_modules`, and dotdirs. `crush_file` and `filePath` refuse credential-shaped files too. That filter is a convenience, not a sandbox — for a real boundary, set `MESHMIND_ALLOWED_ROOTS` (below). Full threat model: [`SECURITY.md`](SECURITY.md).
 
@@ -201,7 +201,8 @@ graph LR
 
 - **12 keyless sources:** `hackernews`, `reddit`, `github`, `github_issues`, `web`, `lobsters`, `bluesky`, `stackoverflow`, `lemmy`, `devto`, `mastodon`, `youtube`
 - Entity extraction — surfaces salient names, libs, keywords
-- Cross-source fusion — clusters results into themes, boosts items corroborated by ≥2 independent sources
+- Cross-source fusion — clusters results into themes (order-independent union-find on title similarity), boosts items corroborated by ≥2 independent sources
+- Ranking from the retrieval literature — BM25 relevance, engagement as a percentile *within each source* (so GitHub stars can't drown out a Lobsters post), recency, and corroboration, merged with Reciprocal Rank Fusion and diversified with MMR
 - Fail-soft — a blocked source returns nothing instead of crashing the run
 - `compress: true` — pipes result through the crusher before returning
 
@@ -229,17 +230,18 @@ date: 2026-06-02T14:11:00.000Z
 
 ### `get_optimized_context`
 
-`{ text? | filePath?, mode?, targetTokens?, algorithms?, maxLines?, summarize?, preview? }` — reversible compression.
+`{ text? | filePath?, mode?, targetTokens?, algorithms?, maxLines?, summarize?, summarizer?, preview? }` — reversible compression.
 
 **Three ways to drive it:**
-- **Budget mode** — set `targetTokens` and MeshMind auto-escalates the pipeline (lossless-ish → stopwords → summarize → truncate) until the output fits. Returns an escalation log so you see how it got there.
+- **Budget mode** — set `targetTokens` and MeshMind auto-escalates the pipeline (lossless-ish → skeleton for code → stopwords → summarize → truncate) until the output fits. Returns an escalation log so you see how it got there.
 - **Explicit** — pick your own `algorithms`.
 - **Default** — leave both for the sensible lossless-ish pipeline.
 
 Other options:
-- **Algorithms (composable):** `strip` · `whitespace` · `line-dedup` · `json-min` · `truncate` · `stopwords` · `summarize`
+- **Algorithms (composable):** `strip` · `whitespace` · `line-dedup` · `json-min` · `skeleton` · `truncate` · `stopwords` · `summarize`
+- **`skeleton`** (code) — keeps imports, types, classes and signatures, collapses function bodies to `{ … }` (`...` in Python). TS/JS via the TypeScript compiler, Python/Go/Rust via ast-grep, other brace languages via a conservative fallback. On this repo's source it saves ~85% while keeping every name.
 - **Modes:** `code` · `web` · `auto`
-- `summarize: true` — delegates to host LLM via MCP sampling; falls back to local extractive
+- `summarize: true` — local extractive summary; add `summarizer: "host"` for an abstractive one via MCP sampling (deprecated in MCP 2026-07-28, falls back to local)
 - `preview: true` — per-step savings breakdown **without** storing a ref or touching stats
 
 **Example output (budget mode):**
@@ -296,7 +298,8 @@ The file extension tells the `strip` step which comment syntax is real, so `#inc
 | "What did people say about `bun` vs `node` in the last 30 days?" | `research_last_30_days` → ranked, fused, multi-source digest |
 | "Research Rust async, but compress it before you read it." | `research_last_30_days` with `compress: true` |
 | "This stack trace is huge — dedupe and trim it before reading." | `get_optimized_context` with `line-dedup` + `truncate` |
-| "Summarize this 20-page doc into the key facts." | `get_optimized_context` with `summarize: true` (host-LLM) |
+| "Summarize this 20-page doc into the key facts." | `get_optimized_context` with `summarize: true` |
+| "Show me just the signatures of this 3k-line file." | `get_optimized_context` with `algorithms: ["strip","skeleton"]` |
 | "Give me back the full original of that compressed blob." | `retrieve_context` with the `ref` |
 | "How many tokens have we saved this session?" | `context_stats` |
 
@@ -373,6 +376,7 @@ payloads — not mocked. **Default pipeline** is deliberately conservative
 | Verbose log (2k lines) | 52,999 | 45,399 | 14.3% | 26 ms |
 | JSON array (2k objects) | 149,998 | 90,000 | **40.0%** | 47 ms |
 | RAG concat (200 chunks) | 18,000 | 17,800 | 1.1% | 5 ms |
+| Source code + `skeleton` | 44,817 | 6,867 | **84.7%** | 120 ms |
 
 The default pipeline only removes low-risk noise — that's why near-duplicate
 prose barely moves. **Budget mode** is where the savings
@@ -437,7 +441,7 @@ Lossy steps exist (strip, dedupe, summarize, truncate), but every compression is
 Sources are fail-soft: a blocked or rate-limited source returns nothing instead of crashing the run. The result lists per-source errors so you know what was skipped.
 
 **Does `summarize` send my data anywhere?**
-Only to your own MCP client's LLM, via standard MCP sampling. If the client doesn't support sampling, MeshMind falls back to local extractive summarization. See [`SECURITY.md`](SECURITY.md).
+No, by default it is local and extractive. Only with `summarizer: "host"` does it go to your own MCP client's LLM via MCP sampling, and it falls back to local if the client doesn't support that. See [`SECURITY.md`](SECURITY.md).
 
 **Can it read files outside my project?**
 By default it reads whatever path the agent gives it, with the privileges of the process. Set `MESHMIND_ALLOWED_ROOTS` to confine it to your project directories — see [Configuration](#configuration) and [`SECURITY.md`](SECURITY.md).

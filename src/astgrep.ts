@@ -8,7 +8,7 @@
  * native binary is unavailable on a platform, callers fall back to regex.
  */
 
-import { registerDynamicLanguage, parse } from "@ast-grep/napi";
+import { registerDynamicLanguage, parse, type SgNode } from "@ast-grep/napi";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -43,6 +43,7 @@ const EXT_TO_LANG: Record<string, string> = {
   ".py": "python",
   ".go": "go",
   ".rs": "rust",
+  ".pyi": "python",
 };
 
 /** Node kinds per language: [functions/types, calls-field, import scaffolding]. */
@@ -85,6 +86,18 @@ function lastSegment(text: string): string {
 
 export function supports(ext: string): boolean {
   return ext in EXT_TO_LANG && ensureRegistered();
+}
+
+/** Parse a supported file and return its root node, or null. */
+export function parseTree(content: string, ext: string): SgNode | null {
+  if (!ensureRegistered()) return null;
+  const lang = EXT_TO_LANG[ext];
+  if (!lang) return null;
+  try {
+    return parse(lang as any, content).root();
+  } catch {
+    return null;
+  }
 }
 
 /** Extract imports/symbols/calls for a supported non-TS/JS file. */
