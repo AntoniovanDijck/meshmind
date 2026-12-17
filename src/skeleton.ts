@@ -279,7 +279,11 @@ function skeletonBraces(text: string): string {
 /* ---- public API ---------------------------------------------------------- */
 
 function oneLine(s: string): string {
-  return s.replace(/\s*\n\s*/g, " ").trim();
+  return s
+    .replace(/\s*\n\s*/g, " ")
+    .replace(/([([<]) /g, "$1")
+    .replace(/,? ([)\]>])/g, "$1")
+    .trim();
 }
 
 function clip(s: string, n: number): string {

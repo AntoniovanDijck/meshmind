@@ -252,6 +252,32 @@ export const z = 1;
     arguments: { path: path.join(__dirname, "..", "src") },
   });
   const sc = scanStruct.structuredContent as { fileCount?: number; godNodes?: unknown[] };
+  const rmRes = await client.callTool({
+    name: "repo_map",
+    arguments: { path: path.join(__dirname, "..", "src"), targetTokens: 300 },
+  });
+  const rmOut = firstText(rmRes);
+  const rmStruct = rmRes.structuredContent as { tokens?: number };
+  pass(
+    "repo_map returns a ranked map within budget",
+    rmOut.includes("# Repo map") && (rmStruct?.tokens ?? 999) <= 300 && rmOut.includes("{ … }"),
+    rmOut.split("\n")[1],
+  );
+  const qText = Array.from({ length: 10 }, (_, i) =>
+    i === 6
+      ? "Connection pooling keeps at most twenty sockets per host and recycles idle ones after a minute."
+      : `Paragraph ${i} describes the colour palette and the typography of the landing page in detail.`,
+  ).join("\n\n");
+  const qRes = await client.callTool({
+    name: "get_optimized_context",
+    arguments: { text: qText, query: "connection pooling sockets" },
+  });
+  const qOut = firstText(qRes);
+  pass(
+    "get_optimized_context query keeps the relevant block",
+    qOut.includes("twenty sockets") && !qOut.includes("Paragraph 3 "),
+    qOut.split("\n")[0],
+  );
   pass(
     "scan_local_codebase returns structuredContent",
     typeof sc?.fileCount === "number" && sc.fileCount > 0 && Array.isArray(sc.godNodes),

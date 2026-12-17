@@ -1,6 +1,6 @@
 {
   "name": "meshmind",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "MeshMind — a single MCP server that merges local codebase mapping, recency research, and token compression for AI agents.",
   "type": "module",
   "bin": {

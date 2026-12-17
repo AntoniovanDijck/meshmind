@@ -8,6 +8,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 _Nothing yet._
 
+## [1.4.0] - 2026-12-18
+
+Everything fits a budget, and the benchmark now measures whether the facts
+survive, not only how many tokens were saved.
+
+### Added
+
+- **`repo_map` tool** (`src/repomap.ts`): a ranked map of a repository's
+  signatures within a token budget. PageRank over the file reference graph,
+  rank handed to the symbols other files use (Aider's approach); `focus`
+  makes it personalized PageRank around the files being edited.
+- **`query` parameter** on `get_optimized_context` and `crush_file`, and a
+  `focus` algorithm: BM25-scored block selection that keeps relevant blocks
+  whole; with `targetTokens` a greedy knapsack fills the budget. Logs are
+  split into line groups so a needle in one long log can be found.
+- **`near-dedup` algorithm**: MinHash + LSH over word shingles drops blocks
+  that are near-copies of earlier ones. RAG fixture: 18,000 → 102 tokens.
+- **`json-sample` algorithm**: large JSON arrays keep their boundaries,
+  error-looking items and > 3σ numeric outliers, with a count of what was
+  omitted. 2k-object fixture: 149,998 → 266 tokens.
+- Budget mode escalates through query focus, JSON sampling and near-dedup
+  before skeleton, stopwords and summarization.
+- **Trending terms** in research: entities with at least twice the daily
+  mention rate in the last 7 days compared with earlier in the window.
+- **Research cache**: results are kept for `MESHMIND_RESEARCH_TTL` seconds
+  (default 3600) under `MESHMIND_HOME`; `fresh: true` bypasses it. Runs
+  where every source failed are not cached.
+- **Fact-retention benchmark**: planted facts per fixture, counted after each
+  pipeline, next to the existing savings table.
+
 ## [1.3.0] - 2026-12-18
 
 Ideas from the research write-up: compression that knows what code is, and

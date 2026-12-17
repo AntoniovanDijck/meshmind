@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 export interface StoreEntry {
   original: string;
@@ -236,4 +237,43 @@ export function readLifetime(): LifetimeStats {
 export function storeLocation(): string | null {
   const p = paths();
   return p ? p.originals : null;
+}
+
+/* ---- generic keyed JSON cache (research results, graph indexes) --------- */
+/**
+ * Small owner-only JSON cache under MESHMIND_HOME/cache/<namespace>/. Keys are
+ * hashed, so any string is safe. Values carry their write time; readers pass
+ * a max age. Fails soft: a cache that can't be read or written is a miss.
+ */
+function cacheFile(namespace: string, key: string): string | null {
+  if (!/^[a-z0-9-]+$/.test(namespace)) return null;
+  const p = paths();
+  if (!p || !HOME) return null;
+  const dir = path.join(HOME, "cache", namespace);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
+  const h = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  return path.join(dir, `${h}.json`);
+}
+
+export function putCache(namespace: string, key: string, value: unknown): void {
+  const file = cacheFile(namespace, key);
+  if (!file) return;
+  atomicWrite(file, JSON.stringify({ at: Date.now(), key, value }));
+}
+
+export function getCache<T>(namespace: string, key: string, maxAgeMs = Infinity): T | null {
+  const file = cacheFile(namespace, key);
+  if (!file) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { at: number; key: string; value: T };
+    if (raw.key !== key) return null; // hash collision guard
+    if (Date.now() - raw.at > maxAgeMs) return null;
+    return raw.value;
+  } catch {
+    return null;
+  }
 }

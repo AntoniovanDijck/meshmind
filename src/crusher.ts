@@ -10,7 +10,10 @@
  *   2. whitespace — collapse blank-line runs + trailing space
  *   3. line-dedup — drop consecutive & global duplicate lines (logs/RAG)
  *   4. json-min   — minify embedded/standalone JSON
- *   5. skeleton   — code only: collapse function bodies to `{ … }` (skeleton.ts)
+ *   5. json-sample — large JSON arrays → boundaries, errors, outliers (textops.ts)
+ *   6. near-dedup — drop near-duplicate blocks via MinHash (textops.ts)
+ *   7. focus      — keep blocks relevant to `query`, BM25 + knapsack (textops.ts)
+ *   8. skeleton   — code only: collapse function bodies to `{ … }` (skeleton.ts)
  *   6. truncate   — first-K / last-K keep with an elision marker (Kneedle-ish)
  *
  * Reversible: every crush is stored under a short content ref; `retrieve(ref)`
@@ -21,6 +24,7 @@ import { createHash } from "node:crypto";
 import { encode, decode } from "gpt-tokenizer";
 import { putOriginal, getOriginal, cachedRefCount, recordCrush, readLifetime } from "./store.js";
 import { skeleton } from "./skeleton.js";
+import { focusOnQuery, nearDedupe, sampleJson } from "./textops.js";
 
 export type CrushMode = "code" | "web" | "auto";
 export type Algorithm =
@@ -28,6 +32,9 @@ export type Algorithm =
   | "whitespace"
   | "line-dedup"
   | "json-min"
+  | "json-sample"
+  | "near-dedup"
+  | "focus"
   | "skeleton"
   | "truncate"
   | "stopwords"
@@ -53,6 +60,10 @@ export interface CrushOptions {
   language?: string;
   /** hard cap applied after the pipeline: head/tail token truncation. */
   maxTokens?: number;
+  /** focus: keep the chunks most relevant to this query. */
+  query?: string;
+  /** focus: token budget for the kept chunks (default: relevance cut-off). */
+  focusBudget?: number;
 }
 
 export interface CrushStep {
@@ -712,6 +723,14 @@ function applyAlgo(
       return minifyJson(text);
     case "skeleton":
       return mode === "code" ? skeleton(text, opts.language) : text;
+    case "json-sample":
+      return sampleJson(text);
+    case "near-dedup":
+      return nearDedupe(text);
+    case "focus":
+      return opts.query
+        ? focusOnQuery(text, opts.query, { budgetTokens: opts.focusBudget, countTokens })
+        : text;
     case "truncate":
       return truncateKeep(text, opts.maxLines ?? 200, opts.keepFirst ?? 40, opts.keepLast ?? 40);
     case "stopwords":
@@ -817,20 +836,31 @@ export function crushToBudget(
   targetTokens: number,
   options: CrushMode | CrushOptions = "auto",
 ): BudgetResult {
-  const opts: CrushOptions = typeof options === "string" ? { mode: options } : options;
+  const opts: CrushOptions = { ...(typeof options === "string" ? { mode: options } : options) };
   const mode: "code" | "web" = !opts.mode || opts.mode === "auto" ? detectMode(input) : opts.mode;
   const escalation: string[] = [];
 
+  // Stages, cheapest loss first. With a query, relevance selection comes
+  // first: it keeps the right blocks whole instead of shrinking everything.
   // For code, collapsing bodies keeps every name and signature and saves far
-  // more than dropping stopwords, so it is the first lossy step.
-  const base: Algorithm[] =
-    mode === "code"
-      ? ["strip", "whitespace", "line-dedup", "json-min", "skeleton"]
-      : ["strip", "whitespace", "line-dedup", "json-min"];
-  const stages: Algorithm[][] =
-    mode === "code"
-      ? [base.slice(0, 4), base, [...base, "stopwords"], [...base, "stopwords", "summarize"]]
-      : [base, [...base, "stopwords"], [...base, "stopwords", "summarize"]];
+  // more than dropping stopwords.
+  const base: Algorithm[] = ["strip", "whitespace", "line-dedup", "json-min"];
+  const focus: Algorithm[] = opts.query ? ["focus"] : [];
+  const dedup: Algorithm[] = ["json-sample", "near-dedup"];
+  const core: Algorithm[] = [
+    ...base,
+    ...focus,
+    ...dedup,
+    ...(mode === "code" ? ["skeleton" as const] : []),
+  ];
+  const stages: Algorithm[][] = [base];
+  if (focus.length) stages.push([...base, ...focus]);
+  stages.push([...base, ...focus, ...dedup]);
+  if (mode === "code") stages.push(core);
+  stages.push([...core, "stopwords"], [...core, "stopwords", "summarize"]);
+  if (opts.query && opts.focusBudget == null) {
+    opts.focusBudget = Math.max(1, Math.floor(targetTokens * 0.9));
+  }
 
   let chosen: CrushResult | null = null;
   let winnerOpts: CrushOptions = { ...opts, mode };
@@ -847,7 +877,7 @@ export function crushToBudget(
   // tokens-per-line, then iterate: token/line is uneven, so tighten the budget
   // until the output is actually under target (bounded retries, hard floor).
   if (chosen && chosen.crushedTokens > targetTokens) {
-    const algos: Algorithm[] = [...base, "summarize", "truncate"];
+    const algos: Algorithm[] = [...core, "summarize", "truncate"];
     const lines = chosen.text.split("\n");
     const perLine = chosen.crushedTokens / Math.max(1, lines.length);
     let lineBudget = Math.max(4, Math.floor(targetTokens / Math.max(0.5, perLine)));

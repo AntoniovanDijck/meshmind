@@ -33,6 +33,7 @@ import {
   CrushResult,
 } from "./crusher.js";
 import { scanCodebase, renderMapSummary, exportMermaid, exportGraphJson } from "./mapper.js";
+import { buildRepoMap } from "./repomap.js";
 import {
   research,
   researchToText,
@@ -55,6 +56,9 @@ const ALGO_ENUM = [
   "whitespace",
   "line-dedup",
   "json-min",
+  "json-sample",
+  "near-dedup",
+  "focus",
   "skeleton",
   "truncate",
   "stopwords",
@@ -215,6 +219,63 @@ server.registerTool(
   }),
 );
 
+/* ---- Tool: repo_map ------------------------------------------------------ */
+server.registerTool(
+  "repo_map",
+  {
+    title: "Ranked repo map within a token budget",
+    description:
+      "The most important signatures of a repository, ranked with PageRank " +
+      "over the file reference graph (who calls/imports whom) and printed " +
+      "until `targetTokens` is spent. Pass `focus` (files you are working on) " +
+      "to personalize the ranking towards them and their neighbours. Use it " +
+      "first on an unfamiliar repo, or to give the agent structural context " +
+      "for a change.",
+    inputSchema: {
+      path: z.string().min(1).describe("Repository directory."),
+      targetTokens: z
+        .number()
+        .int()
+        .min(100)
+        .max(50_000)
+        .optional()
+        .describe("Token budget for the map (default 1000)."),
+      focus: z
+        .array(z.string())
+        .max(50)
+        .optional()
+        .describe("Repo-relative files to centre the ranking on."),
+      maxFiles: z.number().int().positive().max(20_000).optional(),
+    },
+    outputSchema: {
+      tokens: z.number(),
+      shownSymbols: z.number(),
+      totalSymbols: z.number(),
+      topFiles: z.array(z.object({ file: z.string(), rank: z.number() })),
+    },
+    annotations: READ_LOCAL,
+  },
+  guarded(async ({ path: dir, targetTokens, focus, maxFiles }) => {
+    const root = await resolveDir(dir);
+    const map = await scanCodebase(root, maxFiles ? { maxFiles } : {});
+    const budget = targetTokens ?? 1000;
+    const rm = await buildRepoMap(map, { targetTokens: budget, focus, countTokens });
+    const header =
+      `# Repo map — ${map.root}\n` +
+      `[meshmind] ${rm.shownSymbols}/${rm.totalSymbols} symbols, ${rm.tokens}/${budget} tok` +
+      (focus?.length ? ` | focus=${focus.join(",")}` : "") +
+      "\n\n";
+    return structured(header + rm.text, {
+      tokens: rm.tokens,
+      shownSymbols: rm.shownSymbols,
+      totalSymbols: rm.totalSymbols,
+      topFiles: rm.files
+        .slice(0, 10)
+        .map((f) => ({ file: f.file, rank: Math.round(f.rank * 1e4) / 1e4 })),
+    });
+  }),
+);
+
 /* ---- Tool 3: research_last_30_days -------------------------------------- */
 server.registerTool(
   "research_last_30_days",
@@ -247,6 +308,10 @@ server.registerTool(
         .optional()
         .describe("Max items per source (default 10, max 50)."),
       compress: z.boolean().optional().describe("Pipe output through get_optimized_context."),
+      fresh: z
+        .boolean()
+        .optional()
+        .describe("Bypass the local cache (results are cached for MESHMIND_RESEARCH_TTL, 1h)."),
     },
     outputSchema: {
       untrusted: z.literal(true),
@@ -258,6 +323,15 @@ server.registerTool(
       entities: z.array(
         z.object({ term: z.string(), count: z.number(), sources: z.array(z.string()) }),
       ),
+      trending: z.array(
+        z.object({
+          term: z.string(),
+          recent: z.number(),
+          earlier: z.number(),
+          ratio: z.number(),
+        }),
+      ),
+      cached: z.boolean(),
       themes: z.array(
         z.object({
           label: z.string(),
@@ -283,8 +357,9 @@ server.registerTool(
     },
     annotations: READ_NETWORK,
   },
-  guarded(async ({ topic, windowDays, sources, perSource, compress }) => {
+  guarded(async ({ topic, windowDays, sources, perSource, compress, fresh }) => {
     const opts: ResearchOptions = {};
+    if (fresh) opts.fresh = true;
     if (windowDays) opts.windowDays = windowDays;
     if (sources) opts.sources = sources as Source[];
     if (perSource) opts.perSource = perSource;
@@ -299,6 +374,8 @@ server.registerTool(
       itemCount: result.itemCount,
       sources: result.sources,
       entities: result.entities,
+      trending: result.trending,
+      cached: result.cached === true,
       themes: result.themes,
       items: result.items.map(({ source, title, url, score, comments, createdAt, relevance }) => ({
         source,
@@ -330,6 +407,11 @@ function renderSteps(r: CrushResult): string {
     (s) => `  ${s.algo.padEnd(11)} → ${String(s.tokens).padStart(7)} tok  (-${s.savedFromPrev})`,
   );
   return "\nPer-step breakdown:\n" + lines.join("\n") + "\n";
+}
+
+/** The default pipeline with query-focused block selection added. */
+function withFocus(algos: Algorithm[] | undefined): Algorithm[] {
+  return [...(algos ?? ["strip", "whitespace", "line-dedup", "json-min"]), "focus"];
 }
 
 /* ---- Tool 4: get_optimized_context -------------------------------------- */
@@ -368,6 +450,14 @@ server.registerTool(
         .optional()
         .describe("Override the algorithm pipeline (ignored if targetTokens set)."),
       maxLines: z.number().int().positive().optional().describe("truncate: line budget."),
+      query: z
+        .string()
+        .max(500)
+        .optional()
+        .describe(
+          "What you need from the text. Keeps the blocks most relevant to it " +
+            "(BM25), whole, and drops the rest; with targetTokens it fills the budget.",
+        ),
       summarize: z.boolean().optional().describe("Summarize the text (local extractive)."),
       summarizer: z
         .enum(["local", "host"])
@@ -391,6 +481,7 @@ server.registerTool(
       targetTokens,
       algorithms,
       maxLines,
+      query,
       summarize,
       summarizer,
       preview,
@@ -413,7 +504,7 @@ server.registerTool(
 
     // --- budget mode: auto-escalate to fit targetTokens ---
     if (targetTokens) {
-      const b = crushToBudget(input, targetTokens, { mode: m, maxLines, language });
+      const b = crushToBudget(input, targetTokens, { mode: m, maxLines, language, query });
       const verdict = b.hitBudget ? "✓ within budget" : "⚠ floor reached (still over)";
       const header =
         `[meshmind] budget=${targetTokens} tok → ${b.crushedTokens} tok ${verdict} | ` +
@@ -425,7 +516,13 @@ server.registerTool(
     // --- preview mode: per-step breakdown, no ref, no stats ---
     if (preview) {
       const algos = (algorithms as Algorithm[] | undefined) ?? undefined;
-      const p = previewCrush(input, { mode: m, algorithms: algos, maxLines, language });
+      const p = previewCrush(input, {
+        mode: m,
+        algorithms: algos ?? (query ? withFocus(undefined) : undefined),
+        maxLines,
+        language,
+        query,
+      });
       const header =
         `[meshmind] PREVIEW (not stored) mode=${p.mode} ` +
         `${p.originalTokens}→${p.crushedTokens} tokens (-${p.savedPercent}%)\n` +
@@ -439,8 +536,12 @@ server.registerTool(
     const useHost = summarize === true && summarizer === "host";
     const algos =
       (algorithms as Algorithm[] | undefined) ??
-      (summarize && !useHost ? ([...base, "summarize"] as Algorithm[]) : undefined);
-    let r = crush(input, { mode: m, algorithms: algos, maxLines, language });
+      (summarize && !useHost
+        ? ([...base, ...(query ? (["focus"] as Algorithm[]) : []), "summarize"] as Algorithm[])
+        : query
+          ? withFocus(undefined)
+          : undefined);
+    let r = crush(input, { mode: m, algorithms: algos, maxLines, language, query });
 
     let body = r.text;
     let note = summarize && !useHost ? " | summary=extractive(local)" : "";
@@ -495,23 +596,33 @@ server.registerTool(
         .enum(["code", "web", "auto"])
         .optional()
         .describe("Compression regime (default auto)."),
+      query: z
+        .string()
+        .max(500)
+        .optional()
+        .describe("Keep the parts of the file most relevant to this query."),
     },
     annotations: WRITES_STORE,
   },
-  guarded(async ({ path: filePath, targetTokens, mode }) => {
+  guarded(async ({ path: filePath, targetTokens, mode, query }) => {
     const file = await readTextFile(filePath);
     const input = file.text;
     const language = path.extname(file.path) || undefined;
     const m = (mode ?? "auto") as CrushMode;
     if (targetTokens) {
-      const b = crushToBudget(input, targetTokens, { mode: m, language });
+      const b = crushToBudget(input, targetTokens, { mode: m, language, query });
       const verdict = b.hitBudget ? "✓ within budget" : "⚠ floor reached";
       const header =
         `[meshmind] ${filePath}: budget=${targetTokens} → ${b.crushedTokens} tok ${verdict} | ` +
         `${b.originalTokens}→${b.crushedTokens} (-${b.savedPercent}%) | ref=${b.ref}\n\n`;
       return textContent(header + b.text);
     }
-    const r = crush(input, { mode: m, language });
+    const r = crush(input, {
+      mode: m,
+      language,
+      query,
+      algorithms: query ? withFocus(undefined) : undefined,
+    });
     const header =
       `[meshmind] ${filePath}: ${r.originalTokens}→${r.crushedTokens} tokens ` +
       `(-${r.savedPercent}%) | ref=${r.ref}\n\n`;
