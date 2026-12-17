@@ -53,7 +53,7 @@
   "dependencies": {
     "@ast-grep/lang-go": "^0.0.6",
     "@ast-grep/lang-python": "^0.0.6",
-    "@ast-grep/lang-rust": "^0.0.7",
+    "@ast-grep/lang-rust": "^0.0.8",
     "@ast-grep/napi": "^0.43.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "gpt-tokenizer": "^3.4.0",
