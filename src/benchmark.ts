@@ -13,6 +13,7 @@
 import os from "node:os";
 import path from "node:path";
 import { rmSync } from "node:fs";
+import type { CrushOptions } from "./crusher.js";
 
 process.env.MESHMIND_HOME = path.join(os.tmpdir(), `mm-bench-home-${process.pid}`);
 
@@ -74,10 +75,10 @@ interface Row {
   ms: number;
 }
 
-function bench(name: string, input: string): Row {
+function bench(name: string, input: string, opts: CrushOptions = {}): Row {
   const origTok = countTokens(input);
   const t0 = performance.now();
-  const r = crush(input);
+  const r = crush(input, { reversible: false, ...opts });
   const ms = performance.now() - t0;
   return { name, origTok, crushedTok: r.crushedTokens, pct: r.savedPercent, ms };
 }
@@ -112,6 +113,11 @@ async function main() {
     bench("HTML listing (1k rows)", htmlPage(1000)),
     bench("RAG concat (200 chunks)", ragConcat(200)),
     bench("source code (this repo)", await readSelf()),
+    bench("source code + skeleton", await readSelf(), {
+      mode: "code",
+      language: ".ts",
+      algorithms: ["strip", "whitespace", "line-dedup", "json-min", "skeleton"],
+    }),
   ];
   printTable(rows);
 

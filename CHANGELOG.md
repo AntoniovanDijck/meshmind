@@ -8,6 +8,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 _Nothing yet._
 
+## [1.3.0] - 2026-12-18
+
+Ideas from the research write-up: compression that knows what code is, and
+research ranking from the retrieval literature.
+
+### Added
+
+- **`skeleton` compression algorithm** (`src/skeleton.ts`): keeps imports,
+  types, classes and signatures, collapses function bodies to `{ … }`
+  (Python: `...`). TS/JS via the TypeScript compiler API, Python/Go/Rust via
+  ast-grep, other brace languages via a conservative brace matcher that bails
+  out on unbalanced input. Saves ~85% on this repo's source.
+- Budget mode uses `skeleton` as the first lossy step for code, before
+  stopwords and summarization.
+- **Structured output** (`outputSchema` + `structuredContent`) for
+  `scan_local_codebase`, `research_last_30_days` and `context_stats`.
+- `summarizer: "local" | "host"` option on `get_optimized_context`.
+
+### Changed
+
+- **Summarization is local by default.** The 2026-07-28 MCP spec deprecates
+  Sampling, so `summarize: true` now runs the extractive summarizer in-process.
+  Host-LLM summaries via sampling are opt-in with `summarizer: "host"` and
+  still fall back to local.
+- **Research ranking** (`src/ranking.ts`): BM25 + coverage relevance,
+  engagement as a percentile within each source, recency and corroboration,
+  merged with Reciprocal Rank Fusion and diversified with MMR. Before, raw
+  scores were added across sources, so a popular GitHub repo outranked a
+  relevant post regardless of topic.
+- Theme clustering is union-find on pairwise title similarity, so it no longer
+  depends on the order sources answered in.
+
 ## [1.2.0] - 2026-12-17
 
 Security and correctness pass. No tools were added or removed.

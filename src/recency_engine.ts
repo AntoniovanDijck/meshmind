@@ -5,6 +5,10 @@
  * date-windowed. Now with more sources, relevance reranking, dedupe, and HN
  * comment enrichment so the top stories carry real discussion signal.
  *
+ * Ranking: BM25 relevance, per-source engagement percentiles, recency and
+ * cross-source corroboration, merged with Reciprocal Rank Fusion and
+ * diversified with MMR (ranking.ts).
+ *
  * Sources (all keyless / no API token):
  *   hackernews  → Algolia search + comment enrichment
  *   reddit      → search.json with an RSS fallback (the load-bearing path)
@@ -17,6 +21,7 @@
  */
 
 import { replaceTags } from "./crusher.js";
+import { bm25, clusterBySimilarity, jaccard, mmrOrder, percentileWithin, rrf } from "./ranking.js";
 
 export type Source =
   | "hackernews"
@@ -587,13 +592,33 @@ function tokenize(s: string): Set<string> {
   );
 }
 
-/** Jaccard-ish overlap of topic tokens against an item's title+text. */
-function relevanceScore(topicTokens: Set<string>, item: ResearchItem): number {
-  if (topicTokens.size === 0) return 0;
-  const itemTokens = tokenize(`${item.title} ${item.text}`);
-  let hit = 0;
-  for (const t of topicTokens) if (itemTokens.has(t)) hit++;
-  return Math.round((hit / topicTokens.size) * 100) / 100;
+function tokenList(s: string): string[] {
+  return (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 2 && !STOP.has(w));
+}
+
+/**
+ * Relevance in 0..1: half query coverage (what fraction of the topic's words
+ * the item mentions at all), half BM25 normalized to the best item, so rare
+ * topic words weigh more than common ones. Title words count twice.
+ */
+export function scoreRelevance(topic: string, items: ResearchItem[]): void {
+  const q = [...tokenize(topic)];
+  if (q.length === 0) {
+    for (const it of items) it.relevance = 0;
+    return;
+  }
+  const docs = items.map((it) => {
+    const title = tokenList(it.title);
+    return [...title, ...title, ...tokenList(it.text)];
+  });
+  const raw = bm25(q, docs);
+  const max = Math.max(0, ...raw);
+  items.forEach((it, i) => {
+    const present = new Set(docs[i]);
+    const coverage = q.filter((t) => present.has(t)).length / q.length;
+    const b = max > 0 ? raw[i] / max : 0;
+    it.relevance = Math.round((0.5 * coverage + 0.5 * b) * 100) / 100;
+  });
 }
 
 const TRACKING_PARAM = /^(utm_\w+|ref|ref_src|ref_source|source|fbclid|gclid|si|share_id)$/i;
@@ -722,59 +747,92 @@ function extractEntities(items: ResearchItem[], topic: string): Entity[] {
 }
 
 /* ---- fusion: cross-source theme clustering ------------------------------ */
-/**
- * Greedy token-overlap clustering over item titles. Each cluster is a "theme";
- * a theme surfaced by >= 2 distinct sources is "corroborated" — independent
- * communities are talking about the same thing, which is a strong recency
- * signal. Returns themes plus a per-item corroboration map for rank boosting.
- */
-function fuse(items: ResearchItem[]): { themes: Theme[]; boost: Map<ResearchItem, number> } {
-  const tokenized = items.map((it) => ({ it, toks: tokenize(`${it.title}`) }));
-  const used = new Set<number>();
-  const clusters: { members: number[]; keywords: Set<string> }[] = [];
+/** Titles this similar (Jaccard on significant words) belong to one theme. */
+const THEME_SIMILARITY = 0.3;
 
-  for (let i = 0; i < tokenized.length; i++) {
-    if (used.has(i)) continue;
-    const cluster = { members: [i], keywords: new Set(tokenized[i].toks) };
-    used.add(i);
-    for (let j = i + 1; j < tokenized.length; j++) {
-      if (used.has(j)) continue;
-      let shared = 0;
-      for (const t of tokenized[j].toks) if (cluster.keywords.has(t)) shared++;
-      // Need 2+ shared significant tokens to join — avoids spurious merges.
-      if (shared >= 2) {
-        cluster.members.push(j);
-        used.add(j);
-        for (const t of tokenized[j].toks) cluster.keywords.add(t);
-      }
-    }
-    clusters.push(cluster);
-  }
+/**
+ * Clusters item titles into "themes" with union-find over pairwise Jaccard
+ * (order-independent, unlike a greedy pass). A theme surfaced by >= 2
+ * distinct sources is "corroborated": independent communities are talking
+ * about the same thing, which is a strong recency signal. Returns themes plus
+ * a per-item corroboration map for rank boosting.
+ */
+export function fuse(items: ResearchItem[]): { themes: Theme[]; boost: Map<ResearchItem, number> } {
+  const toks = items.map((it) => tokenize(it.title));
+  // Pairs must share at least two significant words, so two-word titles
+  // can't merge on one common term.
+  const sim = (i: number, j: number) => {
+    const s = jaccard(toks[i], toks[j]);
+    if (s === 0) return 0;
+    let shared = 0;
+    for (const t of toks[i]) if (toks[j].has(t)) shared++;
+    return shared >= 2 ? s : 0;
+  };
+  const clusters = clusterBySimilarity(items.length, sim, THEME_SIMILARITY);
 
   const boost = new Map<ResearchItem, number>();
   const themes: Theme[] = [];
   for (const c of clusters) {
-    if (c.members.length < 2) continue; // singletons aren't themes
-    const members = c.members.map((idx) => tokenized[idx].it);
+    if (c.length < 2) continue; // singletons aren't themes
+    const members = c.map((i) => items[i]);
     const sources = [...new Set(members.map((m) => m.source))];
     const corroborated = sources.length >= 2;
-    // Boost every member; corroborated themes boost harder.
-    for (const m of members)
-      boost.set(m, (corroborated ? 0.5 : 0.2) * Math.log2(members.length + 1));
-    const keywords = [...c.keywords].slice(0, 6);
+    for (const m of members) boost.set(m, (corroborated ? 1 : 0.4) * Math.log2(members.length + 1));
+    // Label with the most relevant member; keywords are the words most members share.
+    const lead = [...members].sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0))[0];
+    const freq = new Map<string, number>();
+    for (const i of c) for (const t of toks[i]) freq.set(t, (freq.get(t) ?? 0) + 1);
+    const keywords = [...freq.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 6)
+      .map(([t]) => t);
     themes.push({
-      label: members[0].title.slice(0, 80),
+      label: lead.title.slice(0, 80),
       keywords,
       sources,
       itemCount: members.length,
       corroborated,
     });
   }
-  // Corroborated, larger themes first.
   themes.sort(
     (a, b) => Number(b.corroborated) - Number(a.corroborated) || b.itemCount - a.itemCount,
   );
   return { themes, boost };
+}
+
+/**
+ * Final ordering: weighted Reciprocal Rank Fusion over four signals, then MMR
+ * so near-identical stories don't crowd the top.
+ *
+ *   relevance      (BM25 + coverage)                   weight 2
+ *   engagement     percentile *within its own source*  weight 1
+ *   recency        newer first                         weight 0.5
+ *   corroboration  theme boost from fuse()             weight 1
+ */
+export function rankItems(
+  items: ResearchItem[],
+  boost: Map<ResearchItem, number> = new Map(),
+  now = Date.now(),
+): ResearchItem[] {
+  if (items.length < 2) return items;
+  const engagement = percentileWithin(
+    items.map((it) => Math.log10((it.score ?? 0) + (it.comments ?? 0) + 1)),
+    items.map((it) => it.source),
+  );
+  const age = items.map((it) => {
+    const t = it.createdAt ? Date.parse(it.createdAt) : NaN;
+    return Number.isFinite(t) ? -(now - t) : -Infinity;
+  });
+  const fused = rrf([
+    { values: items.map((it) => it.relevance ?? 0), weight: 2 },
+    { values: engagement, weight: 1 },
+    { values: age, weight: 0.5 },
+    { values: items.map((it) => boost.get(it) ?? 0), weight: 1 },
+  ]);
+  // Items that don't mention the topic at all sink below every item that does.
+  const scores = fused.map((s, i) => ((items[i].relevance ?? 0) > 0 ? s : s - 1));
+  const toks = items.map((it) => tokenize(it.title));
+  return mmrOrder(scores, (i, j) => jaccard(toks[i], toks[j])).map((i) => items[i]);
 }
 
 export interface ResearchOptions {
@@ -804,21 +862,14 @@ export async function research(
     } else errors[sources[i]] = String(r.reason?.message ?? r.reason);
   });
 
-  // Relevance scoring, then dedupe, then fuse (theme clustering + corroboration
-  // boost), then rank by relevance × engagement × corroboration.
-  const topicTokens = tokenize(topic);
-  for (const it of items) it.relevance = relevanceScore(topicTokens, it);
+  // Dedupe, score relevance (BM25 + coverage), fuse into themes, then rank
+  // with Reciprocal Rank Fusion + MMR (see rankItems).
   items = dedupe(items);
+  scoreRelevance(topic, items);
 
   const entities = extractEntities(items, topic);
   const { themes, boost } = fuse(items);
-  items.sort((a, b) => {
-    const ea = (a.score ?? 0) + (a.comments ?? 0);
-    const eb = (b.score ?? 0) + (b.comments ?? 0);
-    const ra = (a.relevance ?? 0) * 10 + Math.log10(ea + 1) + (boost.get(a) ?? 0);
-    const rb = (b.relevance ?? 0) * 10 + Math.log10(eb + 1) + (boost.get(b) ?? 0);
-    return rb - ra;
-  });
+  items = rankItems(items, boost);
 
   return {
     topic,

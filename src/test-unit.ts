@@ -17,7 +17,11 @@ process.env.MESHMIND_HOME = TEST_HOME;
 const { crush, crushToBudget, preview, retrieve, stats, countTokens, crushCode, crushWeb } =
   await import("./crusher.js");
 const { scanCodebase, exportMermaid } = await import("./mapper.js");
-const { normalizeUrl, dedupe } = await import("./recency_engine.js");
+const { normalizeUrl, dedupe, rankItems, fuse, scoreRelevance } =
+  await import("./recency_engine.js");
+const { skeleton, outline } = await import("./skeleton.js");
+const { rrf, mmrOrder, bm25, percentileWithin, clusterBySimilarity, ranksDesc } =
+  await import("./ranking.js");
 const { readTextFile, resolveDir, isSensitive, GuardError } = await import("./guard.js");
 
 /** Resolves to the rejection's message if `p` rejects with a GuardError, else "". */
@@ -297,6 +301,154 @@ async function main() {
     { source: "lobsters", title: "Dup again", url: "https://example.com/post/", text: "" },
   ]);
   pass("dedupe keeps distinct items, drops true duplicates", deduped.length === 3);
+
+  // --- skeleton ---
+  const tsSrc =
+    'import x from "./y.js";\n' +
+    "export function add(a: number, b: number): number {\n  const c = a + b;\n  return c;\n}\n" +
+    "export class Foo {\n  run(n: number) { for (let i = 0; i < n; i++) { log(i); } }\n}\n" +
+    "interface I { a: string }\n";
+  const tsSk = skeleton(tsSrc, ".ts");
+  pass(
+    "skeleton (TS) keeps signatures, imports and types, elides bodies",
+    tsSk.includes("export function add(a: number, b: number): number { … }") &&
+      tsSk.includes("run(n: number) { … }") &&
+      tsSk.includes("interface I { a: string }") &&
+      tsSk.includes('import x from "./y.js"') &&
+      !tsSk.includes("const c"),
+    JSON.stringify(tsSk),
+  );
+  const pySk = skeleton("class A:\n    def m(self, y):\n        return y * 2\n", ".py");
+  pass(
+    "skeleton (Python) elides method bodies to ...",
+    pySk.includes("def m(self, y):") && pySk.includes("...") && !pySk.includes("y * 2"),
+    JSON.stringify(pySk),
+  );
+  const goSk = skeleton('package main\nfunc main() { x("héé") }\n', ".go");
+  pass(
+    "skeleton (Go) handles non-ASCII without off-by-one",
+    goSk.trim().endsWith("func main() { … }"),
+    JSON.stringify(goSk),
+  );
+  const javaSk = skeleton(
+    "public class A {\n  public int get(int y) throws IOException {\n    if (y > 0) { return y; }\n    return 0;\n  }\n}",
+    ".java",
+  );
+  pass(
+    "skeleton (brace fallback) elides Java method bodies, keeps class",
+    javaSk.includes("public int get(int y) throws IOException { … }") &&
+      javaSk.includes("public class A {") &&
+      !javaSk.includes("return 0"),
+    JSON.stringify(javaSk),
+  );
+  pass("skeleton leaves unbalanced input alone", skeleton("int f() { {", ".c") === "int f() { {");
+  const ol = outline(tsSrc, ".ts").map((e) => e.name);
+  pass(
+    "outline lists declarations",
+    ol.includes("add") && ol.includes("Foo") && ol.includes("Foo.run") && ol.includes("I"),
+    ol.join(","),
+  );
+  const codeBudget = crushToBudget(
+    Array.from(
+      { length: 60 },
+      (_, i) =>
+        `export function fn${i}(a: number): number {\n  const v = a * ${i};\n  if (v > 10) {\n    return v - 1;\n  }\n  return v + ${i};\n}\n`,
+    ).join("\n"),
+    800,
+    { mode: "code", language: ".ts", reversible: false },
+  );
+  pass(
+    "budget mode uses skeleton for code before lossy prose steps",
+    codeBudget.hitBudget &&
+      codeBudget.escalation.some((l) => l.includes("skeleton")) &&
+      codeBudget.text.includes("export function fn59(a: number): number { … }"),
+    codeBudget.escalation.join(" | "),
+  );
+
+  // --- ranking primitives ---
+  pass("ranksDesc gives ties the same rank", ranksDesc([5, 9, 5, 1]).join() === "1,0,1,3");
+  const fusedScores = rrf([
+    { values: [3, 2, 1], weight: 1 },
+    { values: [1, 2, 3], weight: 1 },
+    { values: [2, 3, 1], weight: 1 },
+  ]);
+  pass(
+    "rrf rewards consistent rank",
+    fusedScores[1] > fusedScores[0] && fusedScores[1] > fusedScores[2],
+  );
+  const pct = percentileWithin([1000, 10, 5, 1], ["github", "github", "lobsters", "lobsters"]);
+  pass(
+    "percentileWithin normalizes per source",
+    pct[0] === 1 && pct[2] === 1 && pct[1] === 0 && pct[3] === 0,
+  );
+  const bmScores = bm25(["rust"], [["rust", "async"], ["python"], ["rust", "rust", "rust"]]);
+  pass(
+    "bm25 scores matching docs only",
+    bmScores[1] === 0 && bmScores[0] > 0 && bmScores[2] > bmScores[0],
+  );
+  const dupSim = (i: number, j: number) => (i < 2 && j < 2 ? 1 : 0);
+  const order = mmrOrder([1, 0.99, 0.5], dupSim, 0.5);
+  pass("mmrOrder demotes a near-duplicate", order.join() === "0,2,1", order.join());
+  const clusters = clusterBySimilarity(
+    4,
+    (i, j) => (Math.abs(i - j) === 1 && i + j !== 3 ? 1 : 0),
+    0.5,
+  );
+  pass(
+    "clusterBySimilarity is transitive and order-free",
+    clusters.length === 2 && clusters.some((c) => c.join() === "0,1"),
+    JSON.stringify(clusters),
+  );
+
+  // --- research ranking end to end (offline) ---
+  const now = Date.parse("2026-06-16T00:00:00Z");
+  const sample = [
+    {
+      source: "github" as const,
+      title: "Unrelated repo about cooking",
+      url: "https://github.com/a/b",
+      text: "",
+      score: 50_000,
+      createdAt: "2026-06-10T00:00:00Z",
+    },
+    {
+      source: "lobsters" as const,
+      title: "Bun HTTP server benchmarks",
+      url: "https://l/1",
+      text: "bun is fast",
+      score: 30,
+      createdAt: "2026-06-15T00:00:00Z",
+    },
+    {
+      source: "hackernews" as const,
+      title: "Bun HTTP server benchmarks vs Node",
+      url: "https://h/1",
+      text: "",
+      score: 400,
+      createdAt: "2026-06-14T00:00:00Z",
+    },
+    {
+      source: "reddit" as const,
+      title: "Why we moved our API to Bun",
+      url: "https://r/1",
+      text: "bun runtime",
+      score: 120,
+      createdAt: "2026-06-01T00:00:00Z",
+    },
+  ];
+  scoreRelevance("bun benchmarks", sample);
+  const { themes, boost } = fuse(sample);
+  const ranked = rankItems(sample, boost, now);
+  pass(
+    "rankItems: raw star counts can't beat relevance",
+    ranked[ranked.length - 1].title.startsWith("Unrelated"),
+    ranked.map((r) => r.title).join(" | "),
+  );
+  pass(
+    "fuse: corroborated theme across two sources",
+    themes.some((t) => t.corroborated && t.sources.length === 2),
+    JSON.stringify(themes),
+  );
 
   // --- guard: filesystem arguments ---
   const gdir = await fs.mkdtemp(path.join(os.tmpdir(), "mm-guard-"));

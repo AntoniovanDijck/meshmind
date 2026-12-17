@@ -233,9 +233,28 @@ export const z = 1;
   });
   const sumOut = firstText(sumRes);
   pass(
-    "summarize reduces prose (extractive fallback)",
-    sumOut.includes("summary=extractive(fallback)") && sumOut.length < longProse.length,
+    "summarize is local (extractive) by default, no sampling",
+    sumOut.includes("summary=extractive(local)") && sumOut.length < longProse.length,
     sumOut.split("\n")[0],
+  );
+  const hostRes = await client.callTool({
+    name: "get_optimized_context",
+    arguments: { text: longProse, mode: "web", summarize: true, summarizer: "host" },
+  });
+  const hostOut = firstText(hostRes);
+  pass(
+    "summarizer=host falls back to local when the client has no sampling",
+    hostOut.includes("summary=extractive(fallback") && hostOut.length < longProse.length,
+    hostOut.split("\n")[0],
+  );
+  const scanStruct = await client.callTool({
+    name: "scan_local_codebase",
+    arguments: { path: path.join(__dirname, "..", "src") },
+  });
+  const sc = scanStruct.structuredContent as { fileCount?: number; godNodes?: unknown[] };
+  pass(
+    "scan_local_codebase returns structuredContent",
+    typeof sc?.fileCount === "number" && sc.fileCount > 0 && Array.isArray(sc.godNodes),
   );
 
   // --- export_codebase_graph (mermaid) ---

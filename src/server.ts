@@ -55,6 +55,7 @@ const ALGO_ENUM = [
   "whitespace",
   "line-dedup",
   "json-min",
+  "skeleton",
   "truncate",
   "stopwords",
   "summarize",
@@ -64,12 +65,18 @@ function textContent(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
+/** Text for the model plus the same data as JSON for clients and scripts. */
+function structured(text: string, data: Record<string, unknown>) {
+  return { content: [{ type: "text" as const, text }], structuredContent: data };
+}
+
 /** Tool-level failure: `isError` lets the client/LLM see the call failed. */
 function errorContent(message: string) {
   return { content: [{ type: "text" as const, text: `Error: ${message}` }], isError: true };
 }
 
-type ToolResult = ReturnType<typeof textContent> | ReturnType<typeof errorContent>;
+type ToolResult =
+  ReturnType<typeof textContent> | ReturnType<typeof structured> | ReturnType<typeof errorContent>;
 
 /**
  * Wrap a handler so guard rejections and unexpected failures come back as a
@@ -110,6 +117,10 @@ const UNTRUSTED_NOTICE =
  * Abstractive summary via MCP sampling — delegates to the host LLM instead of a
  * bundled ONNX model. Returns null if the client doesn't support sampling, so
  * the caller can fall back to the extractive `summarize` algorithm.
+ *
+ * Opt-in only (`summarizer: "host"`): the 2026-07-28 MCP spec deprecates
+ * Sampling, so the local extractive summarizer is the default and this path
+ * is kept only for clients that still support it.
  */
 async function summarizeViaHost(text: string): Promise<string | null> {
   try {
@@ -151,12 +162,35 @@ server.registerTool(
         .optional()
         .describe("Max files to scan (default 2000, max 20000)."),
     },
+    outputSchema: {
+      root: z.string(),
+      fileCount: z.number(),
+      astFiles: z.number(),
+      totalLines: z.number(),
+      edgeCount: z.number(),
+      byLanguage: z.record(z.string(), z.number()),
+      communityCount: z.number(),
+      godNodes: z.array(z.object({ id: z.string(), degree: z.number() })),
+      cycles: z.array(z.array(z.string())),
+      orphans: z.array(z.string()),
+    },
     annotations: READ_LOCAL,
   },
   guarded(async ({ path: dir, raw, maxFiles }) => {
     const root = await resolveDir(dir);
     const map = await scanCodebase(root, maxFiles ? { maxFiles } : {});
-    return textContent(raw ? JSON.stringify(map, null, 2) : renderMapSummary(map));
+    return structured(raw ? JSON.stringify(map, null, 2) : renderMapSummary(map), {
+      root: map.root,
+      fileCount: map.fileCount,
+      astFiles: map.astFiles,
+      totalLines: map.totalLines,
+      edgeCount: map.edges.length,
+      byLanguage: map.byLanguage,
+      communityCount: map.analysis.communityCount,
+      godNodes: map.analysis.godNodes,
+      cycles: map.analysis.cycles,
+      orphans: map.analysis.orphans,
+    });
   }),
 );
 
@@ -214,6 +248,39 @@ server.registerTool(
         .describe("Max items per source (default 10, max 50)."),
       compress: z.boolean().optional().describe("Pipe output through get_optimized_context."),
     },
+    outputSchema: {
+      untrusted: z.literal(true),
+      topic: z.string(),
+      windowDays: z.number(),
+      fetchedAt: z.string(),
+      itemCount: z.number(),
+      sources: z.array(z.string()),
+      entities: z.array(
+        z.object({ term: z.string(), count: z.number(), sources: z.array(z.string()) }),
+      ),
+      themes: z.array(
+        z.object({
+          label: z.string(),
+          keywords: z.array(z.string()),
+          sources: z.array(z.string()),
+          itemCount: z.number(),
+          corroborated: z.boolean(),
+        }),
+      ),
+      items: z.array(
+        z.object({
+          source: z.string(),
+          title: z.string(),
+          url: z.string(),
+          score: z.number().optional(),
+          comments: z.number().optional(),
+          createdAt: z.string().optional(),
+          relevance: z.number().optional(),
+        }),
+      ),
+      errors: z.record(z.string(), z.string()),
+      ref: z.string().optional(),
+    },
     annotations: READ_NETWORK,
   },
   guarded(async ({ topic, windowDays, sources, perSource, compress }) => {
@@ -224,15 +291,35 @@ server.registerTool(
 
     const result = await research(topic, opts);
     const raw = researchToText(result);
+    const data = {
+      untrusted: true as const,
+      topic: result.topic,
+      windowDays: result.windowDays,
+      fetchedAt: result.fetchedAt,
+      itemCount: result.itemCount,
+      sources: result.sources,
+      entities: result.entities,
+      themes: result.themes,
+      items: result.items.map(({ source, title, url, score, comments, createdAt, relevance }) => ({
+        source,
+        title,
+        url,
+        ...(score != null ? { score } : {}),
+        ...(comments != null ? { comments } : {}),
+        ...(createdAt ? { createdAt } : {}),
+        ...(relevance != null ? { relevance } : {}),
+      })),
+      errors: result.errors,
+    };
 
     if (compress) {
       const crushed = crush(raw, "web");
       const header =
         `[meshmind] compressed research: ${crushed.originalTokens}→` +
         `${crushed.crushedTokens} tokens (-${crushed.savedPercent}%) | ref=${crushed.ref}\n\n`;
-      return textContent(UNTRUSTED_NOTICE + header + crushed.text);
+      return structured(UNTRUSTED_NOTICE + header + crushed.text, { ...data, ref: crushed.ref });
     }
-    return textContent(UNTRUSTED_NOTICE + raw);
+    return structured(UNTRUSTED_NOTICE + raw, data);
   }),
 );
 
@@ -255,9 +342,11 @@ server.registerTool(
       "Three modes of use: (1) set `targetTokens` and MeshMind auto-escalates " +
       "algorithms until the output fits your budget; (2) set explicit " +
       "`algorithms`; (3) leave both for sensible defaults. Algorithms: strip, " +
-      "whitespace, line-dedup, json-min, truncate, stopwords, summarize. Set " +
-      "summarize=true for an abstractive summary via the host LLM (MCP " +
-      "sampling), extractive fallback. `preview=true` shows the per-step savings " +
+      "whitespace, line-dedup, json-min, skeleton (code: bodies → { … }), " +
+      "truncate, stopwords, summarize. Set summarize=true for a local " +
+      "extractive summary; add summarizer='host' to ask the host LLM via MCP " +
+      "sampling instead (deprecated in MCP 2026-07-28; falls back to local). " +
+      "`preview=true` shows the per-step savings " +
       "WITHOUT storing a ref. Returns compressed payload, exact BPE savings, and " +
       "a `ref` for retrieve_context. Provide exactly one of `text` or `filePath` " +
       `(max ${MAX_INPUT_BYTES} bytes).`,
@@ -279,10 +368,14 @@ server.registerTool(
         .optional()
         .describe("Override the algorithm pipeline (ignored if targetTokens set)."),
       maxLines: z.number().int().positive().optional().describe("truncate: line budget."),
-      summarize: z
-        .boolean()
+      summarize: z.boolean().optional().describe("Summarize the text (local extractive)."),
+      summarizer: z
+        .enum(["local", "host"])
         .optional()
-        .describe("Abstractive summary via host LLM (sampling), extractive fallback."),
+        .describe(
+          "With summarize: 'local' (default, extractive, no LLM) or 'host' " +
+            "(abstractive via MCP sampling, falls back to local).",
+        ),
       preview: z
         .boolean()
         .optional()
@@ -291,7 +384,17 @@ server.registerTool(
     annotations: WRITES_STORE,
   },
   guarded(async (args) => {
-    const { text, filePath, mode, targetTokens, algorithms, maxLines, summarize, preview } = args;
+    const {
+      text,
+      filePath,
+      mode,
+      targetTokens,
+      algorithms,
+      maxLines,
+      summarize,
+      summarizer,
+      preview,
+    } = args;
     const hasText = typeof text === "string" && text.length > 0;
     if (hasText === Boolean(filePath)) {
       return errorContent("provide exactly one of `text` or `filePath`.");
@@ -332,25 +435,28 @@ server.registerTool(
     }
 
     // --- explicit/default pipeline ---
+    const base: Algorithm[] = ["strip", "whitespace", "line-dedup", "json-min"];
+    const useHost = summarize === true && summarizer === "host";
     const algos =
       (algorithms as Algorithm[] | undefined) ??
-      (summarize
-        ? (["strip", "whitespace", "line-dedup", "json-min", "summarize"] as Algorithm[])
-        : undefined);
-    const r = crush(input, { mode: m, algorithms: algos, maxLines, language });
+      (summarize && !useHost ? ([...base, "summarize"] as Algorithm[]) : undefined);
+    let r = crush(input, { mode: m, algorithms: algos, maxLines, language });
 
     let body = r.text;
-    let note = "";
+    let note = summarize && !useHost ? " | summary=extractive(local)" : "";
     let crushedTokens = r.crushedTokens;
 
-    if (summarize) {
+    if (useHost) {
       const abstractive = await summarizeViaHost(r.text);
       if (abstractive) {
         body = abstractive;
         crushedTokens = countTokens(abstractive);
         note = " | summary=abstractive(host-llm)";
       } else {
-        note = " | summary=extractive(fallback)";
+        r = crush(input, { mode: m, algorithms: [...base, "summarize"], maxLines, language });
+        body = r.text;
+        crushedTokens = r.crushedTokens;
+        note = " | summary=extractive(fallback: client has no sampling)";
       }
     }
 
@@ -448,9 +554,32 @@ server.registerTool(
       "(persisted across restarts under MESHMIND_HOME) — compress calls, " +
       "original vs. crushed tokens, percent saved, cached refs, first/last seen.",
     inputSchema: {},
+    outputSchema: {
+      session: z.object({
+        calls: z.number(),
+        originalTokens: z.number(),
+        crushedTokens: z.number(),
+        savedTokens: z.number(),
+        savedPercent: z.number(),
+        cachedRefs: z.number(),
+      }),
+      lifetime: z.object({
+        calls: z.number(),
+        originalTokens: z.number(),
+        crushedTokens: z.number(),
+        savedTokens: z.number(),
+        savedPercent: z.number(),
+        cachedRefs: z.number(),
+        firstSeen: z.string(),
+        lastSeen: z.string(),
+      }),
+    },
     annotations: READ_LOCAL,
   },
-  guarded(async () => textContent(JSON.stringify(stats(), null, 2))),
+  guarded(async () => {
+    const s = stats();
+    return structured(JSON.stringify(s, null, 2), { ...s });
+  }),
 );
 
 async function main(): Promise<void> {

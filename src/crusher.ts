@@ -10,7 +10,8 @@
  *   2. whitespace — collapse blank-line runs + trailing space
  *   3. line-dedup — drop consecutive & global duplicate lines (logs/RAG)
  *   4. json-min   — minify embedded/standalone JSON
- *   5. truncate   — first-K / last-K keep with an elision marker (Kneedle-ish)
+ *   5. skeleton   — code only: collapse function bodies to `{ … }` (skeleton.ts)
+ *   6. truncate   — first-K / last-K keep with an elision marker (Kneedle-ish)
  *
  * Reversible: every crush is stored under a short content ref; `retrieve(ref)`
  * returns the original. Losses are recoverable, not permanent.
@@ -19,10 +20,18 @@
 import { createHash } from "node:crypto";
 import { encode, decode } from "gpt-tokenizer";
 import { putOriginal, getOriginal, cachedRefCount, recordCrush, readLifetime } from "./store.js";
+import { skeleton } from "./skeleton.js";
 
 export type CrushMode = "code" | "web" | "auto";
 export type Algorithm =
-  "strip" | "whitespace" | "line-dedup" | "json-min" | "truncate" | "stopwords" | "summarize";
+  | "strip"
+  | "whitespace"
+  | "line-dedup"
+  | "json-min"
+  | "skeleton"
+  | "truncate"
+  | "stopwords"
+  | "summarize";
 
 export interface CrushOptions {
   mode?: CrushMode;
@@ -701,6 +710,8 @@ function applyAlgo(
       return dedupeLines(text, mode);
     case "json-min":
       return minifyJson(text);
+    case "skeleton":
+      return mode === "code" ? skeleton(text, opts.language) : text;
     case "truncate":
       return truncateKeep(text, opts.maxLines ?? 200, opts.keepFirst ?? 40, opts.keepLast ?? 40);
     case "stopwords":
@@ -792,6 +803,7 @@ export interface BudgetResult extends CrushResult {
  * the pipeline until the output fits `targetTokens` (or we run out of moves):
  *
  *   stage 1  strip + whitespace + line-dedup + json-min   (lossless-ish)
+ *   stage 1b + skeleton (code only)                       (bodies → `{ … }`)
  *   stage 2  + stopwords                                  (prose filler)
  *   stage 3  + summarize at shrinking ratios              (extractive)
  *   stage 4  + truncate to a computed line budget         (line cap)
@@ -809,8 +821,16 @@ export function crushToBudget(
   const mode: "code" | "web" = !opts.mode || opts.mode === "auto" ? detectMode(input) : opts.mode;
   const escalation: string[] = [];
 
-  const base: Algorithm[] = ["strip", "whitespace", "line-dedup", "json-min"];
-  const stages: Algorithm[][] = [base, [...base, "stopwords"], [...base, "stopwords", "summarize"]];
+  // For code, collapsing bodies keeps every name and signature and saves far
+  // more than dropping stopwords, so it is the first lossy step.
+  const base: Algorithm[] =
+    mode === "code"
+      ? ["strip", "whitespace", "line-dedup", "json-min", "skeleton"]
+      : ["strip", "whitespace", "line-dedup", "json-min"];
+  const stages: Algorithm[][] =
+    mode === "code"
+      ? [base.slice(0, 4), base, [...base, "stopwords"], [...base, "stopwords", "summarize"]]
+      : [base, [...base, "stopwords"], [...base, "stopwords", "summarize"]];
 
   let chosen: CrushResult | null = null;
   let winnerOpts: CrushOptions = { ...opts, mode };
@@ -827,14 +847,7 @@ export function crushToBudget(
   // tokens-per-line, then iterate: token/line is uneven, so tighten the budget
   // until the output is actually under target (bounded retries, hard floor).
   if (chosen && chosen.crushedTokens > targetTokens) {
-    const algos: Algorithm[] = [
-      "strip",
-      "whitespace",
-      "line-dedup",
-      "json-min",
-      "summarize",
-      "truncate",
-    ];
+    const algos: Algorithm[] = [...base, "summarize", "truncate"];
     const lines = chosen.text.split("\n");
     const perLine = chosen.crushedTokens / Math.max(1, lines.length);
     let lineBudget = Math.max(4, Math.floor(targetTokens / Math.max(0.5, perLine)));
