@@ -21,7 +21,7 @@ You:    "Map this repo and show me hub modules and import cycles."
 Agent:  Scanning 87 files… (AST: 71, regex: 16)
         📦 4 communities detected
         🔗 Hub nodes: server.ts (degree 12), mapper.ts (degree 9)
-        ⚠️  Import cycle: crusher.ts → server.ts → crusher.ts
+        ⚠️  Import cycle: api.ts → auth.ts → api.ts
         Summary: 312 edges, 6 orphan files, 2 god nodes
 ```
 
@@ -101,14 +101,37 @@ No API keys. No build step. `npx` fetches it on first run. For other clients see
 
 ## 🔒 Security & privacy
 
-**Everything runs locally. Nothing is stored. Nothing is sent to third parties.**
+**Everything runs locally. Nothing is sent to a MeshMind server — there isn't one.**
 
-- **Codebase mapping** — reads files on your machine, builds graph in memory, returns summary. No data leaves the process.
-- **Research** — fetches public URLs (HN, Reddit, GitHub, etc.) the same way your browser would. No auth tokens required or stored.
-- **Compression** — runs entirely in-process. The `ref` cache is in-memory only and cleared when the process exits.
-- **Summarization** — when `summarize: true`, your text is sent to your **own MCP client's LLM** via standard MCP sampling (i.e. the same model your agent already uses). If your client doesn't support sampling, MeshMind falls back to local extractive summarization — nothing leaves the process.
+- **Codebase mapping** — reads files on your machine, builds the graph in memory, returns a summary. No data leaves the process.
+- **Research** — fetches a fixed list of public endpoints (HN, Reddit, GitHub, …). Only your search topic is sent to them; no auth tokens are required or stored. Results are third-party text, so MeshMind labels them as untrusted in its output.
+- **Compression** — runs in-process. To make compression reversible, the **original text is saved to disk** under `MESHMIND_HOME` (default `~/.meshmind`), unencrypted, readable only by your user (`0700`/`0600`), capped at `MESHMIND_CACHE_MAX` entries. Don't compress secrets you wouldn't want on disk.
+- **Summarization** — when `summarize: true`, your text is sent to your **own MCP client's LLM** via standard MCP sampling (the model your agent already uses). If your client doesn't support sampling, MeshMind falls back to local extractive summarization.
 
-MeshMind intentionally skips `.env` files, secrets-pattern filenames, `node_modules`, and dotdirs during codebase scans. Full threat model: [`SECURITY.md`](SECURITY.md).
+Codebase scans skip `.env` files, key/credential-shaped filenames, `node_modules`, and dotdirs. `crush_file` and `filePath` refuse credential-shaped files too. That filter is a convenience, not a sandbox — for a real boundary, set `MESHMIND_ALLOWED_ROOTS` (below). Full threat model: [`SECURITY.md`](SECURITY.md).
+
+### Configuration
+
+All optional, set as environment variables in your MCP client config:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MESHMIND_ALLOWED_ROOTS` | _(unset: any path)_ | Directories MeshMind may read, separated by `:` (`;` on Windows). When set, every `path` / `filePath` must resolve inside one of them, symlinks included. **Recommended.** |
+| `MESHMIND_HOME` | `~/.meshmind` | Where originals and lifetime stats are stored. |
+| `MESHMIND_CACHE_MAX` | `500` | Max stored originals (least recently used are evicted). |
+| `MESHMIND_MAX_INPUT_BYTES` | `5242880` (5 MB) | Largest `text` or file accepted by the compression tools. |
+
+```json
+{
+  "mcpServers": {
+    "meshmind": {
+      "command": "npx",
+      "args": ["-y", "meshmind"],
+      "env": { "MESHMIND_ALLOWED_ROOTS": "/Users/me/code" }
+    }
+  }
+}
+```
 
 ---
 
@@ -126,19 +149,25 @@ MeshMind intentionally skips `.env` files, secrets-pattern filenames, `node_modu
 - Skips `node_modules`, build dirs, dotdirs, secrets-pattern files
 - Default: compact summary with `ast=N` coverage; `raw: true` returns full JSON
 
-**Example output:**
-```json
-{
-  "fileCount": 87,
-  "astFiles": 71,
-  "edges": 312,
-  "analysis": {
-    "hubs": ["server.ts", "mapper.ts"],
-    "cycles": [["crusher.ts", "server.ts"]],
-    "orphans": ["legacy/old-api.ts"],
-    "communityCount": 4
-  }
-}
+**Example output** (MeshMind scanning its own `src/`, shortened):
+```
+# Codebase Map — /path/to/meshmind/src
+files=10 (ast=10) lines=4260 symbols=156 edges=213 communities=2 langs=[.ts:10]
+
+## Analysis
+- ⚠️  Hub module: crusher.ts (degree 5).
+- Hubs: crusher.ts(5), mapper.ts(4), server.ts(4), test-unit.ts(4), guard.ts(3)
+
+## Files
+- crusher.ts (881L) :: CrushMode,Algorithm,CrushOptions,CrushStep,CrushResult,…
+- guard.ts (113L) :: isSensitive,GuardError,resolvePath,resolveDir,readTextFile,…
+
+## Local dependencies
+- crusher.ts -> store.ts
+- server.ts -> crusher.ts, mapper.ts, recency_engine.ts, guard.ts
+
+## Call graph (inferred)
+- benchmark.ts → crusher.ts::countTokens [EXTRACTED]
 ```
 
 ---
@@ -153,10 +182,15 @@ MeshMind intentionally skips `.env` files, secrets-pattern filenames, `node_modu
 **Example Mermaid output:**
 ```
 graph LR
-  server.ts --> mapper.ts
-  server.ts --> crusher.ts
-  mapper.ts --> astgrep.ts
-  crusher.ts -.-> server.ts
+  n0["astgrep.ts"]
+  n1["crusher.ts"]
+  n2["mapper.ts"]
+  n3["server.ts"]
+  n4["store.ts"]
+  n1 --> n4
+  n2 --> n0
+  n3 --> n1
+  n3 --> n2
 ```
 
 ---
@@ -171,20 +205,24 @@ graph LR
 - Fail-soft — a blocked source returns nothing instead of crashing the run
 - `compress: true` — pipes result through the crusher before returning
 
-**Example output (truncated):**
-```json
-{
-  "topic": "Bun vs Node",
-  "totalResults": 42,
-  "themes": [
-    {
-      "label": "Bun 1.2 HTTP performance benchmarks",
-      "sources": ["hackernews", "reddit", "devto"],
-      "topItem": { "title": "Bun 1.2 is faster than Node on HTTP", "score": 847 }
-    }
-  ],
-  "entities": ["Bun", "Node 22", "Deno", "WinterTC"]
-}
+- `windowDays` up to 365, `perSource` up to 50. Sources without a date filter of their own (`web`, `devto`) are best-effort on the window.
+- The output starts with a notice that the content is untrusted third-party text.
+
+**Output shape** (illustrative values):
+```
+# Research: Bun vs Node (last 30 days)
+fetched=2026-06-16T10:00:00.000Z items=42 sources=[hackernews,reddit,…]
+
+## Key entities
+Bun(18/4src), Deno(7/3src), WinterTC(3/2src)
+
+## Themes (fused across sources)
+- ✦ corroborated [hackernews/reddit/devto] Bun HTTP performance benchmarks (5 items)
+
+## [hackernews] Bun is faster than Node on HTTP 847pts 312c rel=1
+https://example.com/bun-http
+date: 2026-06-02T14:11:00.000Z
+…
 ```
 
 ---
@@ -214,6 +252,8 @@ Escalation:
   [+truncate maxLines=44]                →  353 tok
 ```
 
+If line-based truncation still can't reach the budget (a few enormous lines, minified JSON), a final head/tail **token cap** guarantees it.
+
 ---
 
 ### `crush_file`
@@ -221,6 +261,8 @@ Escalation:
 `{ path, targetTokens?, mode? }` — read a file and compress it in one call.
 
 The shortcut for "this file is too big to read." With `targetTokens`, auto-escalates until it fits; otherwise applies the default pipeline. Returns compressed payload + exact BPE savings + a reversible `ref`.
+
+The file extension tells the `strip` step which comment syntax is real, so `#include`, Rust `#[attributes]` and JS `#private` fields survive, and Python's `//` operator isn't mistaken for a comment. Files over `MESHMIND_MAX_INPUT_BYTES` and credential-shaped files are refused.
 
 ---
 
@@ -320,20 +362,20 @@ Then point the client at `node /ABS/PATH/TO/meshmind/build/server.js`.
 
 ## Benchmarks
 
-Real numbers from `npm run benchmark` (Node 22, Apple Silicon) on representative
+Real numbers from `npm run benchmark` (Node 22) on representative
 payloads — not mocked. **Default pipeline** is deliberately conservative
 (lossless-ish: strip/whitespace/line-dedup/json-min):
 
 | Fixture | Orig tokens | Crushed | Saved | Time |
 |---|---:|---:|---:|---:|
 | HTML listing (1k rows) | 37,091 | 7,001 | **81.1%** | 5 ms |
-| Source code (this repo) | 28,194 | 22,745 | 19.3% | 20 ms |
+| Source code (this repo) | 36,358 | 28,053 | 22.8% | 35 ms |
 | Verbose log (2k lines) | 52,999 | 45,399 | 14.3% | 26 ms |
-| JSON array (2k objects) | 149,998 | 146,002 | 2.7% | 33 ms |
+| JSON array (2k objects) | 149,998 | 90,000 | **40.0%** | 47 ms |
 | RAG concat (200 chunks) | 18,000 | 17,800 | 1.1% | 5 ms |
 
-The default pipeline only removes provably-safe noise — that's why structured
-JSON and near-duplicate prose barely move. **Budget mode** is where the savings
+The default pipeline only removes low-risk noise — that's why near-duplicate
+prose barely moves. **Budget mode** is where the savings
 live: it escalates through lossy stages until your target is hit.
 
 | Target | Result | Hit? | Time |
@@ -366,6 +408,7 @@ Live network sources are **opt-in** (`RUN_NETWORK_TESTS=1`) so the default suite
 src/
   crusher.ts          # compression pipeline + budget escalation    ← headroom
   store.ts            # persistent reversible store + lifetime stats
+  guard.ts            # path allowlist, secret-file filter, input size caps
   mapper.ts           # collect → extract → graph → cluster/analyze ← graphify
   astgrep.ts          # multi-language AST (Python/Go/Rust)         ← graphify
   recency_engine.ts   # parallel keyless source fetchers + fusion   ← last30days
@@ -388,7 +431,7 @@ No. Every research source is keyless/public, and compression + mapping are fully
 TS/JS/TSX/JSX via the TypeScript compiler API. Python, Go, Rust via ast-grep (tree-sitter). Everything else falls back to regex. The summary's `ast=N` tells you how many files got a real AST.
 
 **Is the compression lossy? Can I get the original back?**
-Lossy steps exist (strip, dedupe, summarize), but every compression is stored under a `ref`. Call `retrieve_context` with that `ref` to recover the exact original. Refs are **persisted to disk** under `MESHMIND_HOME` (default `~/.meshmind`), so they survive restarts — retrieve a blob you compressed yesterday. LRU-bounded (default 500 entries — tune via `MESHMIND_CACHE_MAX`). If the disk is unavailable, the store falls back to in-memory for the session.
+Lossy steps exist (strip, dedupe, summarize, truncate), but every compression is stored under a `ref`. Call `retrieve_context` with that `ref` to recover the exact original. Refs are **persisted to disk** under `MESHMIND_HOME` (default `~/.meshmind`), so they survive restarts — retrieve a blob you compressed yesterday. LRU-bounded (default 500 entries — tune via `MESHMIND_CACHE_MAX`). If the disk is unavailable, the store falls back to in-memory for the session.
 
 **A research source returned nothing / errored.**
 Sources are fail-soft: a blocked or rate-limited source returns nothing instead of crashing the run. The result lists per-source errors so you know what was skipped.
@@ -397,7 +440,10 @@ Sources are fail-soft: a blocked or rate-limited source returns nothing instead 
 Only to your own MCP client's LLM, via standard MCP sampling. If the client doesn't support sampling, MeshMind falls back to local extractive summarization. See [`SECURITY.md`](SECURITY.md).
 
 **Can it read files outside my project?**
-It reads whatever path you give it, with the privileges of the process. Run it in a sandbox if you need to constrain that — details in [`SECURITY.md`](SECURITY.md).
+By default it reads whatever path the agent gives it, with the privileges of the process. Set `MESHMIND_ALLOWED_ROOTS` to confine it to your project directories — see [Configuration](#configuration) and [`SECURITY.md`](SECURITY.md).
+
+**Which Node versions are supported?**
+Node 20 or newer.
 
 **Why "MeshMind"?**
 It meshes three separate context tools into one mind for your agent. 🕸️🧠

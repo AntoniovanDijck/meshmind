@@ -17,18 +17,12 @@
  */
 
 import { createHash } from "node:crypto";
-import { encode } from "gpt-tokenizer";
+import { encode, decode } from "gpt-tokenizer";
 import { putOriginal, getOriginal, cachedRefCount, recordCrush, readLifetime } from "./store.js";
 
 export type CrushMode = "code" | "web" | "auto";
 export type Algorithm =
-  | "strip"
-  | "whitespace"
-  | "line-dedup"
-  | "json-min"
-  | "truncate"
-  | "stopwords"
-  | "summarize";
+  "strip" | "whitespace" | "line-dedup" | "json-min" | "truncate" | "stopwords" | "summarize";
 
 export interface CrushOptions {
   mode?: CrushMode;
@@ -43,6 +37,13 @@ export interface CrushOptions {
   reversible?: boolean;
   /** record a per-algorithm token breakdown in result.steps. */
   trackSteps?: boolean;
+  /**
+   * File extension hint (".py", ".ts", …) so `strip` knows which comment
+   * syntax is real. Without it the syntax is inferred from the text.
+   */
+  language?: string;
+  /** hard cap applied after the pipeline: head/tail token truncation. */
+  maxTokens?: number;
 }
 
 export interface CrushStep {
@@ -74,10 +75,56 @@ const DEFAULT_ALGOS: Algorithm[] = ["strip", "whitespace", "line-dedup", "json-m
  * OpenAI + broadly representative of modern LLM tokenizers). Falls back to a
  * char/word heuristic only if the encoder throws on pathological input.
  */
+/**
+ * The BPE merge loop is quadratic in the length of a single pre-token, and a
+ * pre-token is an unbroken run of one character class. Ordinary text never
+ * notices, but 1 MB of spaces (or `aaaa…`, or `&&&&…`) takes minutes. Cutting
+ * such runs every MAX_RUN characters keeps encoding linear; the count can
+ * drift by at most one token per cut, and only on input that pathological.
+ */
+const MAX_RUN = 256;
+
+function charClass(code: number): number {
+  if (code === 32 || (code >= 9 && code <= 13)) return 0; // whitespace
+  if (code >= 48 && code <= 57) return 1; // digit
+  if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code > 127) return 2; // letter
+  return 3; // punctuation / symbols
+}
+
+function safeEncode(text: string): number[] {
+  const cuts: number[] = [];
+  let run = 0;
+  let prev = -1;
+  for (let i = 0; i < text.length; i++) {
+    const cls = charClass(text.charCodeAt(i));
+    if (cls === prev) {
+      if (++run >= MAX_RUN) {
+        // never cut between the two halves of a surrogate pair
+        const c = text.charCodeAt(i);
+        if (c < 0xdc00 || c > 0xdfff) {
+          cuts.push(i);
+          run = 0;
+        }
+      }
+    } else {
+      prev = cls;
+      run = 1;
+    }
+  }
+  if (cuts.length === 0) return encode(text);
+  const out: number[] = [];
+  let start = 0;
+  for (const cut of [...cuts, text.length]) {
+    for (const tok of encode(text.slice(start, cut))) out.push(tok);
+    start = cut;
+  }
+  return out;
+}
+
 export function countTokens(text: string): number {
   if (!text) return 0;
   try {
-    return encode(text).length;
+    return safeEncode(text).length;
   } catch {
     const words = (text.match(/[A-Za-z0-9_]+/g) || []).length;
     const punct = (text.match(/[^\sA-Za-z0-9_]/g) || []).length;
@@ -97,25 +144,240 @@ function detectMode(text: string): "code" | "web" {
   return codeSignals > 5 ? "code" : "web";
 }
 
+/* ---- linear-time delimiter stripping ------------------------------------ */
+/**
+ * Lazy regexes like /\/\*[\s\S]*?\*\// go quadratic when an opener never
+ * closes: every `/*` rescans to the end of the input, so a hostile 1 MB file
+ * of unclosed openers used to block the server for half a minute. These
+ * scanners do the same job in a single pass.
+ */
+function removeDelimited(text: string, open: string, close: string, fill = ""): string {
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const start = text.indexOf(open, i);
+    if (start === -1) break;
+    const end = text.indexOf(close, start + open.length);
+    if (end === -1) break; // unterminated: keep the rest verbatim
+    out += text.slice(i, start) + fill;
+    i = end + close.length;
+  }
+  return out + text.slice(i);
+}
+
+/** Strip trailing spaces/tabs from every line (linear; /[ \t]+$/gm is not). */
+function stripTrailingSpace(text: string): string {
+  let out = "";
+  let lineStart = 0;
+  for (;;) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? text.length : nl;
+    let end = lineEnd;
+    while (end > lineStart) {
+      const c = text.charCodeAt(end - 1);
+      if (c !== 32 && c !== 9) break;
+      end--;
+    }
+    out += text.slice(lineStart, end);
+    if (nl === -1) break;
+    out += "\n";
+    lineStart = nl + 1;
+  }
+  return out;
+}
+
+/** Remove Python triple-quoted blocks (`"""…"""` / `'''…'''`). */
+function removeTripleQuoted(text: string): string {
+  let out = "";
+  let i = 0;
+  const dead = new Set<string>(); // quote kinds with no closer left
+  for (;;) {
+    const d = dead.has('"""') ? -1 : text.indexOf('"""', i);
+    const q = dead.has("'''") ? -1 : text.indexOf("'''", i);
+    if (d === -1 && q === -1) break;
+    const start = d === -1 ? q : q === -1 ? d : Math.min(d, q);
+    const quote = text.slice(start, start + 3);
+    const end = text.indexOf(quote, start + 3);
+    if (end === -1) {
+      dead.add(quote);
+      continue;
+    }
+    out += text.slice(i, start);
+    i = end + 3;
+  }
+  return out + text.slice(i);
+}
+
+/** Remove whole `<tag …>…</tag>` elements for the given tag names. */
+function removeElements(html: string, tags: string[]): string {
+  const lower = html.toLowerCase();
+  const opener = new RegExp(`<(${tags.join("|")})\\b`, "gi");
+  const dead = new Set<string>(); // tags with no closing tag left
+  let out = "";
+  let i = 0;
+  let m: RegExpExecArray | null;
+  while ((m = opener.exec(html)) !== null) {
+    const tag = m[1].toLowerCase();
+    if (dead.has(tag)) continue;
+    const close = `</${tag}>`;
+    const end = lower.indexOf(close, m.index);
+    if (end === -1) {
+      dead.add(tag);
+      continue;
+    }
+    out += html.slice(i, m.index) + " ";
+    i = end + close.length;
+    opener.lastIndex = i;
+  }
+  return out + html.slice(i);
+}
+
+/**
+ * Markdown links → their label, images → nothing. Single pass with cached
+ * bracket positions, so `[[[[…` can't trigger the rescans a regex would do.
+ */
+function stripMarkdownLinks(text: string): string {
+  let out = "";
+  let i = 0; // start of the text not yet copied to `out`
+  let pos = 0; // where to look for the next "["
+  let close = -1; // cached position of the next "]"
+  let paren = -1; // cached position of the next ")"
+  for (;;) {
+    const start = text.indexOf("[", pos);
+    if (start === -1) break;
+    if (close <= start) {
+      close = text.indexOf("]", start + 1);
+      if (close === -1) break;
+    }
+    if (text.charCodeAt(close + 1) !== 40 /* ( */) {
+      pos = start + 1;
+      continue;
+    }
+    if (paren < close + 2) {
+      paren = text.indexOf(")", close + 2);
+      if (paren === -1) break;
+    }
+    const isImage = start > i && text.charCodeAt(start - 1) === 33; /* ! */
+    const label = text.slice(start + 1, close);
+    if (!isImage && label.length === 0) {
+      pos = start + 1;
+      continue;
+    }
+    out += text.slice(i, isImage ? start - 1 : start) + (isImage ? " " : label);
+    i = pos = paren + 1;
+  }
+  return out + text.slice(i);
+}
+
+const BLOCK_TAG = /^\/?(p|div|br|li|tr|h[1-6]|section|article)\b/i;
+
+/**
+ * Replace every `<…>` tag in one pass: block-level tags become `block`,
+ * everything else becomes `inline`. Linear, unlike /<[^>]+>/g on input full of
+ * `<` with no closing `>`.
+ */
+export function replaceTags(html: string, inline = " ", block = inline): string {
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const start = html.indexOf("<", i);
+    if (start === -1) break;
+    const end = html.indexOf(">", start + 1);
+    if (end === -1) break; // no more complete tags
+    if (end === start + 1) {
+      out += html.slice(i, end + 1); // "<>" is not a tag
+    } else {
+      const isBlock = block !== inline && BLOCK_TAG.test(html.slice(start + 1, start + 12));
+      out += html.slice(i, start) + (isBlock ? block : inline);
+    }
+    i = end + 1;
+  }
+  return out + html.slice(i);
+}
+
 /* ---- algorithm: strip --------------------------------------------------- */
-export function crushCode(src: string): string {
+/**
+ * Which comment syntax a payload uses. Getting this wrong is destructive:
+ * treating `#` as a comment in C-family code deletes `#include`, Rust
+ * `#[derive]` and JS `#private` fields, and treating `//` as a comment in
+ * Python deletes everything after a floor division.
+ */
+export type CommentStyle = "slash" | "hash" | "both";
+
+const HASH_EXT = new Set([
+  ".py",
+  ".pyi",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".fish",
+  ".rb",
+  ".pl",
+  ".pm",
+  ".r",
+  ".jl",
+  ".ex",
+  ".exs",
+  ".yml",
+  ".yaml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".tf",
+  ".nix",
+  ".ps1",
+  ".mk",
+  ".dockerfile",
+]);
+const BOTH_EXT = new Set([".php"]);
+
+/** Infer the comment syntax from a file extension, falling back to the text. */
+export function commentStyle(text: string, language?: string): CommentStyle {
+  const ext = language?.toLowerCase();
+  if (ext) {
+    if (HASH_EXT.has(ext)) return "hash";
+    if (BOTH_EXT.has(ext)) return "both";
+    if (/^\.[a-z0-9+]+$/.test(ext) && ext !== ".txt" && ext !== ".log") return "slash";
+  }
+  // Hard evidence that `#` is syntax, not a comment marker.
+  if (/^[ \t]*#[ \t]*(include|define|ifn?def|endif|pragma|import|region|undef)\b/m.test(text))
+    return "slash";
+  if (/#!?\[/.test(text) || /\bthis\.#[A-Za-z_]/.test(text)) return "slash";
+  if (/^#{2,6}\s/m.test(text)) return "slash"; // markdown headings
+  let hash = 0;
+  let slash = 0;
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    if (/^#(?!!)(\s|$)/.test(t) || /^(def|class|elif|if|for|while|with)\b.*:$/.test(t)) hash++;
+    else if (/^(fi|esac|done|then)$/.test(t)) hash++;
+    else if (/^(\/\/|\/\*|\*\/|\*\s)/.test(t) || /[;{}]$/.test(t)) slash++;
+  }
+  return hash > slash ? "hash" : "slash";
+}
+
+export function crushCode(src: string, style: CommentStyle = commentStyle(src)): string {
   let out = src;
-  out = out.replace(/\/\*[\s\S]*?\*\//g, "");
-  out = out.replace(/(^|\s)\/\/[^\n]*/g, "$1");
-  out = out.replace(/(^|\s)#[^\n!][^\n]*/g, "$1"); // keep shebang `#!`
-  out = out.replace(/("""|''')[\s\S]*?\1/g, "");
-  out = out.replace(/[ \t]+$/gm, "");
+  if (style !== "hash") {
+    out = removeDelimited(out, "/*", "*/");
+    out = out.replace(/(^|\s)\/\/[^\n]*/g, "$1");
+  }
+  if (style !== "slash") {
+    out = out.replace(/(^|\s)#[^\n!][^\n]*/g, "$1"); // keep shebang `#!`
+    out = removeTripleQuoted(out);
+  }
+  out = stripTrailingSpace(out);
   out = out.replace(/([^\s])[ \t]{2,}/g, "$1 ");
   return out;
 }
 
 export function crushWeb(raw: string): string {
   let out = raw;
-  out = out.replace(/<(script|style|noscript|template|svg)[\s\S]*?<\/\1>/gi, " ");
-  out = out.replace(/<(nav|footer|header|aside|form)[\s\S]*?<\/\1>/gi, " ");
-  out = out.replace(/<!--[\s\S]*?-->/g, " ");
-  out = out.replace(/<\/?(p|div|br|li|tr|h[1-6]|section|article)\b[^>]*>/gi, "\n");
-  out = out.replace(/<[^>]+>/g, " ");
+  out = removeElements(out, ["script", "style", "noscript", "template", "svg"]);
+  out = removeElements(out, ["nav", "footer", "header", "aside", "form"]);
+  out = removeDelimited(out, "<!--", "-->", " ");
+  out = replaceTags(out, " ", "\n");
 
   const entities: Record<string, string> = {
     "&amp;": "&",
@@ -130,8 +392,7 @@ export function crushWeb(raw: string): string {
   };
   out = out.replace(/&[a-z#0-9]+;/gi, (m) => entities[m.toLowerCase()] ?? " ");
 
-  out = out.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
-  out = out.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  out = stripMarkdownLinks(out);
   out = out.replace(/^[ \t]*[#>*-]{1,}[ \t]+/gm, "");
   out = out.replace(/^[ \t]*[-=_*]{3,}[ \t]*$/gm, "");
   out = out.replace(/`{1,3}/g, "");
@@ -153,7 +414,14 @@ function collapseWhitespace(text: string): string {
  * in logs / stack traces / RAG concatenations). Keeps first occurrence; appends
  * an "(xN)" count when a line repeats consecutively.
  */
-function dedupeLines(text: string): string {
+function dedupeLines(text: string, mode: "code" | "web" = "web"): string {
+  // In code, indentation is structure: `    }` followed by `  }` are two
+  // different closers, and collapsing them into `}  (x2)` corrupts the block.
+  // So code compares lines exactly and never folds punctuation-only lines.
+  const keyOf = (line: string): string => {
+    if (mode !== "code") return line.trim();
+    return /[A-Za-z0-9]/.test(line) ? line.trimEnd() : "";
+  };
   const lines = text.split("\n");
   const out: string[] = [];
   let prev: string | null = null;
@@ -165,8 +433,8 @@ function dedupeLines(text: string): string {
   };
 
   for (const line of lines) {
-    const key = line.trim();
-    if (key && key === prev?.trim()) {
+    const key = keyOf(line);
+    if (key && prev !== null && key === keyOf(prev)) {
       run++;
     } else {
       flush();
@@ -314,6 +582,37 @@ function truncateKeep(text: string, maxLines: number, keepFirst: number, keepLas
   return [...head, `… [meshmind elided ${elided} lines] …`, ...tail].join("\n");
 }
 
+/* ---- hard cap: token-level truncation ----------------------------------- */
+/**
+ * Last-resort cap for budget mode. Line-based truncation can't get under a
+ * budget when the payload is a few enormous lines (minified JSON, a one-line
+ * log dump), so this cuts on token boundaries instead: keep the head and the
+ * tail, drop the middle, and say how much went missing.
+ */
+export function truncateToTokens(text: string, maxTokens: number): string {
+  const tokens = safeEncode(text);
+  if (tokens.length <= maxTokens) return text;
+  let budget = Math.max(1, Math.floor(maxTokens));
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const marker = `\n… [meshmind elided ${tokens.length - budget} tokens] …\n`;
+    const room = budget - safeEncode(marker).length;
+    let out: string;
+    if (room < 8) {
+      out = decode(tokens.slice(0, budget)); // too small for a marker: head only
+    } else {
+      const head = Math.ceil(room * 0.6);
+      const tail = room - head;
+      out = decode(tokens.slice(0, head)) + marker + decode(tokens.slice(tokens.length - tail));
+    }
+    out = out.trim();
+    const got = countTokens(out);
+    if (got <= maxTokens) return out;
+    // A cut through a multi-byte character can re-encode slightly longer.
+    budget = Math.max(1, budget - (got - maxTokens) - 1);
+  }
+  return decode(tokens.slice(0, 1));
+}
+
 /* ---- reversible store + stats ------------------------------------------ */
 /**
  * Originals + lifetime stats are persisted to disk via store.ts (survives
@@ -395,11 +694,11 @@ function applyAlgo(
 ): string {
   switch (algo) {
     case "strip":
-      return mode === "code" ? crushCode(text) : crushWeb(text);
+      return mode === "code" ? crushCode(text, commentStyle(text, opts.language)) : crushWeb(text);
     case "whitespace":
       return collapseWhitespace(text);
     case "line-dedup":
-      return dedupeLines(text);
+      return dedupeLines(text, mode);
     case "json-min":
       return minifyJson(text);
     case "truncate":
@@ -435,6 +734,13 @@ export function crush(input: string, options: CrushMode | CrushOptions = "auto")
     }
   }
   text = text.trim();
+  if (opts.maxTokens && opts.maxTokens > 0) {
+    text = truncateToTokens(text, opts.maxTokens);
+    if (trackSteps) {
+      const t = countTokens(text);
+      steps.push({ algo: "truncate", tokens: t, savedFromPrev: Math.max(0, prevTokens - t) });
+    }
+  }
 
   const ref = refFor(input);
   if (reversible) putOriginal(ref, { original: input, mode, at: new Date().toISOString() });
@@ -488,7 +794,8 @@ export interface BudgetResult extends CrushResult {
  *   stage 1  strip + whitespace + line-dedup + json-min   (lossless-ish)
  *   stage 2  + stopwords                                  (prose filler)
  *   stage 3  + summarize at shrinking ratios              (extractive)
- *   stage 4  + truncate to a computed line budget         (hard cap)
+ *   stage 4  + truncate to a computed line budget         (line cap)
+ *   stage 5  + head/tail token truncation                 (hard cap)
  *
  * Stops at the first stage under budget. The final result is persisted (a real
  * ref you can retrieve) unless reversible:false was passed.
@@ -550,6 +857,15 @@ export function crushToBudget(
       const ratio = targetTokens / Math.max(1, r.crushedTokens);
       lineBudget = Math.max(4, Math.floor(lineBudget * ratio * 0.85));
     }
+  }
+
+  // Stage 5: line-based truncation bottoms out when the payload is a handful of
+  // very long lines. Cut on token boundaries so the budget is always honoured.
+  if (chosen && chosen.crushedTokens > targetTokens) {
+    winnerOpts = { ...winnerOpts, maxTokens: targetTokens };
+    const r = crush(input, { ...winnerOpts, reversible: false });
+    escalation.push(`[+token cap ${targetTokens}] → ${r.crushedTokens} tok`);
+    chosen = r;
   }
 
   // Re-run the exact winning pipeline once with persistence (so the ref is real).
