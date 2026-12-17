@@ -6,7 +6,69 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-_Nothing yet._
+Security and correctness pass. No tools were added or removed.
+
+### Security
+
+- **Path traversal in `retrieve_context`** — a `ref` was joined straight into a
+  file path, so `../../x` could read any `*.json` file the process could reach.
+  Refs must now match `cf_` + 16 hex characters.
+- **`MESHMIND_ALLOWED_ROOTS`** — opt-in allowlist of directories for every
+  `path` / `filePath` argument (symlinks resolved before the check).
+- **Persistent store is owner-only** — `~/.meshmind` is created `0700` and
+  originals `0600` (was world-readable under a default umask).
+- **Denial of service on hostile input** — several regexes and the BPE tokenizer
+  were quadratic: 1 MB of unclosed `/*`, `<!--`, `[`, blank lines, or a single
+  repeated character blocked the server for 30 seconds to many minutes. All of
+  these now run in well under a second.
+- **Input caps** — `text` and files are limited to `MESHMIND_MAX_INPUT_BYTES`
+  (default 5 MB); research responses to 4 MB; `maxFiles`, `windowDays`,
+  `perSource`, and `topic` are bounded.
+- `crush_file` / `filePath` refuse credential-shaped files (`.env`, private
+  keys, `~/.ssh`, `~/.aws`, `.npmrc`, …); the mapper's filter covers the same
+  list.
+- Research output is labelled as untrusted third-party content and only
+  `http(s)` links are passed on.
+- Dependencies: `@modelcontextprotocol/sdk` 1.29 → 1.32, `zod` 3 → 4, plus
+  transitive updates. `npm audit` went from 21 findings (2 critical, 6 high) to
+  0.
+- Docker image runs as the unprivileged `node` user.
+
+### Fixed
+
+- `strip` no longer destroys code: `#` was treated as a comment in every
+  language, deleting C `#include`/`#define`, Rust `#[attributes]` and JS
+  `#private` fields, and `//` was treated as a comment in Python, deleting
+  everything after a floor division. Comment syntax now follows the file
+  extension (or is inferred from the text).
+- `line-dedup` no longer folds differently-indented closing braces into
+  `}  (x2)` in code. As a side effect, pretty-printed JSON now survives to the
+  `json-min` step (benchmark: 2.7% → 40% saved).
+- Budget mode always meets `targetTokens`: a final head/tail token cap handles
+  payloads that are a few enormous lines, where line truncation hit a floor.
+- Research dedupe dropped the whole query string, so every Hacker News
+  discussion link (`item?id=…`) and every YouTube video (`watch?v=…`) collapsed
+  into a single result. Only tracking parameters are stripped now.
+- The Reddit RSS fallback, Lobsters, and Lemmy ignored `windowDays`; the web
+  source now passes a date filter too.
+- Tool failures set `isError: true` instead of returning an error as normal
+  text; a missing scan directory is an error rather than an empty map.
+- `get_optimized_context` rejects `text` and `filePath` together (it silently
+  used the file).
+- The server reports the version from `package.json` instead of a hardcoded
+  string.
+- The mapper follows dynamic `import()`; it no longer keeps every scanned
+  file's content in memory; Mermaid export uses collision-free ids and
+  disambiguates files that share a basename.
+
+### Changed
+
+- **Node 20 or newer is required** (Node 18 is end-of-life). CI runs on
+  Node 20/22/24.
+- All tools declare MCP annotations (`readOnlyHint`, `openWorldHint`, …).
+- Test and benchmark files are no longer shipped in the npm package.
+- README: the security section claimed nothing was stored on disk, which has
+  been untrue since 1.1.0; example outputs now match what the tools return.
 
 ## [1.1.0] - 2026-06-16
 

@@ -12,6 +12,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { extractAstGrep, supports as astGrepSupports } from "./astgrep.js";
+import { isSensitive } from "./guard.js";
 
 const CODE_EXTENSIONS = new Set([
   ".ts",
@@ -57,12 +58,6 @@ const IGNORE_DIRS = new Set([
   "vendor",
   "out",
 ]);
-
-const SENSITIVE = [
-  /(^|[\\/])\.(env|envrc)(\.|$)/i,
-  /\.(pem|key|p12|pfx|cert|crt|der|p8)$/i,
-  /(\.netrc|\.pgpass|\.htpasswd)$/i,
-];
 
 /** Confidence labels, mirroring graphify. */
 export type Confidence = "EXTRACTED" | "INFERRED" | "AMBIGUOUS";
@@ -117,10 +112,6 @@ export interface ScanOptions {
   maxFileBytes?: number;
 }
 
-function isSensitive(p: string): boolean {
-  return SENSITIVE.some((re) => re.test(p));
-}
-
 async function collectFiles(root: string, opts: Required<ScanOptions>): Promise<string[]> {
   const found: string[] = [];
   async function walk(dir: string): Promise<void> {
@@ -153,16 +144,16 @@ const IMPORT_PATTERNS: RegExp[] = [
   /\bimport\s+(?:[\w*${}\s,]+\s+from\s+)?["']([^"']+)["']/g,
   /\brequire\(\s*["']([^"']+)["']\s*\)/g,
   /\bfrom\s+([\w.]+)\s+import\b/g,
-  /^\s*import\s+([\w.]+)/gm,
-  /^\s*use\s+([\w:]+)/gm,
+  /^[ \t]*import\s+([\w.]+)/gm,
+  /^[ \t]*use\s+([\w:]+)/gm,
 ];
 
 const SYMBOL_PATTERNS: RegExp[] = [
   /\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g,
   /\b(?:export\s+)?class\s+([A-Za-z_$][\w$]*)/g,
   /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g,
-  /^\s*def\s+([A-Za-z_]\w*)/gm,
-  /^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)/gm,
+  /^[ \t]*def\s+([A-Za-z_]\w*)/gm,
+  /^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_]\w*)/gm,
   /\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/g,
   /\b(?:type|struct|interface|enum)\s+([A-Za-z_$][\w$]*)/g,
 ];
@@ -214,6 +205,14 @@ function extractTsAst(content: string, ext: string): Extraction {
       ts.isStringLiteral(node.arguments[0])
     ) {
       imports.add((node.arguments[0] as ts.StringLiteral).text);
+    } else if (
+      // dynamic `import("./x.js")` — otherwise lazily-loaded modules look orphaned
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments[0] &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      imports.add(node.arguments[0].text);
     }
 
     // top-level-ish declarations (any depth — name is what matters for the graph)
@@ -260,7 +259,6 @@ function extractRegex(content: string): Extraction {
 }
 
 interface RawFile extends FileNode {
-  content: string;
   calls: string[];
   ast: boolean;
 }
@@ -304,7 +302,6 @@ async function extractFile(full: string, root: string, maxBytes: number): Promis
     imports: ex.imports,
     symbols: ex.symbols,
     calls: ex.calls,
-    content: raw,
     ast,
   };
 }
@@ -532,7 +529,7 @@ export async function scanCodebase(
     }
   }
 
-  const files: FileNode[] = raw.map(({ content, calls, ast, ...f }) => f);
+  const files: FileNode[] = raw.map(({ calls, ast, ...f }) => f);
   const astCount = raw.filter((r) => r.ast).length;
   const communities = clusterFiles([...index], dependencies);
   for (const node of nodes) {
@@ -605,16 +602,28 @@ export function renderMapSummary(map: CodebaseMap): string {
 
 /** Export the file-level dependency graph as a Mermaid diagram. */
 export function exportMermaid(map: CodebaseMap): string {
-  const id = (p: string) =>
-    "n" + Math.abs([...p].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7));
+  // Sequential ids: a hash of the path can collide and silently merge nodes.
+  const ids = new Map<string, string>();
+  const id = (p: string) => {
+    let v = ids.get(p);
+    if (!v) ids.set(p, (v = `n${ids.size}`));
+    return v;
+  };
+  // Mermaid has no escape for `"` inside a quoted label; use its entity form.
+  const label = (p: string) => p.replace(/"/g, "#quot;").replace(/[\r\n]+/g, " ");
+  // Basenames alone are ambiguous (every package has an index.ts), so fall back
+  // to the relative path whenever a basename is shared.
+  const posix = map.files.map((f) => f.path.split(path.sep).join("/"));
+  const baseCount = new Map<string, number>();
+  for (const pp of posix) {
+    const b = path.posix.basename(pp);
+    baseCount.set(b, (baseCount.get(b) ?? 0) + 1);
+  }
   const lines = ["graph LR"];
-  const seen = new Set<string>();
-  for (const f of map.files) {
-    const pp = f.path.split(path.sep).join("/");
-    if (!seen.has(pp)) {
-      lines.push(`  ${id(pp)}["${path.basename(pp)}"]`);
-      seen.add(pp);
-    }
+  for (const pp of posix) {
+    if (ids.has(pp)) continue;
+    const b = path.posix.basename(pp);
+    lines.push(`  ${id(pp)}["${label((baseCount.get(b) ?? 0) > 1 ? pp : b)}"]`);
   }
   for (const [src, targets] of Object.entries(map.dependencies)) {
     for (const t of targets) lines.push(`  ${id(src)} --> ${id(t)}`);

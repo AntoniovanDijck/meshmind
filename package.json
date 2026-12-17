@@ -9,6 +9,8 @@
   "main": "build/server.js",
   "files": [
     "build",
+    "!build/test-*.js",
+    "!build/benchmark.js",
     "README.md",
     "LICENSE",
     "CREDITS.md"
@@ -46,17 +48,17 @@
     "url": "https://github.com/AntoniovanDijck/meshmind/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "dependencies": {
     "@ast-grep/lang-go": "^0.0.6",
     "@ast-grep/lang-python": "^0.0.6",
     "@ast-grep/lang-rust": "^0.0.7",
     "@ast-grep/napi": "^0.43.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "gpt-tokenizer": "^3.4.0",
     "typescript": "^6.0.3",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

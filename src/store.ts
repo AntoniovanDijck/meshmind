@@ -35,6 +35,16 @@ export interface LifetimeStats {
 
 const CACHE_MAX = Math.max(1, Number(process.env.MESHMIND_CACHE_MAX) || 500);
 
+/**
+ * Refs are content hashes minted by crusher.ts. Anything else is rejected
+ * before it reaches the filesystem: a ref is caller-supplied (retrieve_context)
+ * and is used to build a file name, so `../../x` must never get that far.
+ */
+const REF_RE = /^cf_[0-9a-f]{16}$/;
+export function isValidRef(ref: string): boolean {
+  return typeof ref === "string" && REF_RE.test(ref);
+}
+
 /* ---- lazy paths (resolved on first use so tests can set MESHMIND_HOME) ---- */
 let HOME: string | null = null;
 let ORIGINALS: string | null = null;
@@ -58,7 +68,15 @@ function paths(): { originals: string; statsFile: string } | null {
     HOME = process.env.MESHMIND_HOME || path.join(os.homedir(), ".meshmind");
     ORIGINALS = path.join(HOME, "originals");
     STATS_FILE = path.join(HOME, "stats.json");
-    fs.mkdirSync(ORIGINALS, { recursive: true });
+    // Owner-only: originals are plaintext copies of whatever was compressed.
+    fs.mkdirSync(ORIGINALS, { recursive: true, mode: 0o700 });
+    for (const dir of [HOME, ORIGINALS]) {
+      try {
+        fs.chmodSync(dir, 0o700); // tighten dirs created by older versions
+      } catch {
+        /* best-effort (no-op on Windows) */
+      }
+    }
     return { originals: ORIGINALS, statsFile: STATS_FILE };
   } catch {
     diskOk = false;
@@ -68,18 +86,24 @@ function paths(): { originals: string; statsFile: string } | null {
 
 /** Atomic write: temp file + rename, so a crash never leaves a half file. */
 function atomicWrite(file: string, data: string): boolean {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, data, "utf8");
+    fs.writeFileSync(tmp, data, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, file);
     return true;
   } catch {
+    try {
+      fs.unlinkSync(tmp); // don't leave a half-written temp file behind
+    } catch {
+      /* nothing to clean up */
+    }
     return false;
   }
 }
 
 /* ---- originals ---------------------------------------------------------- */
 export function putOriginal(ref: string, entry: StoreEntry): void {
+  if (!isValidRef(ref)) return;
   const p = paths();
   if (!p) {
     memStore.set(ref, entry);
@@ -101,6 +125,7 @@ export function putOriginal(ref: string, entry: StoreEntry): void {
 }
 
 export function getOriginal(ref: string): string | null {
+  if (!isValidRef(ref)) return null;
   const p = paths();
   if (!p) return memStore.get(ref)?.original ?? null;
   try {
@@ -113,7 +138,7 @@ export function getOriginal(ref: string): string | null {
     } catch {
       /* best-effort */
     }
-    return entry.original;
+    return typeof entry.original === "string" ? entry.original : null;
   } catch {
     return memStore.get(ref)?.original ?? null;
   }

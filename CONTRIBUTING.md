@@ -14,13 +14,13 @@ npm run build
 npm test            # offline unit + MCP integration tests
 ```
 
-- **Node ≥ 18** is required.
+- **Node ≥ 20** is required.
 - The codebase is TypeScript (ESM, `Node16` module resolution). Source lives in
   `src/`, compiled output in `build/`.
 
 ## Before you open a PR
 
-Run the full local check — CI runs the same steps on Node 18/20/22:
+Run the full local check — CI runs the same steps on Node 20/22/24:
 
 ```bash
 npm run lint          # eslint

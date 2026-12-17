@@ -50,6 +50,46 @@ async function main() {
       ].every((n) => names.includes(n)),
   );
 
+  // --- handshake + metadata ---
+  const pkgVersion = JSON.parse(
+    await fs.readFile(path.join(__dirname, "..", "package.json"), "utf8"),
+  ).version;
+  pass(
+    "server reports the package.json version",
+    client.getServerVersion()?.version === pkgVersion,
+    `${client.getServerVersion()?.version}`,
+  );
+  pass(
+    "every tool carries MCP annotations",
+    tools.tools.every((t) => typeof t.annotations?.readOnlyHint === "boolean"),
+  );
+
+  // --- failures are flagged with isError ---
+  const badRef = await client.callTool({
+    name: "retrieve_context",
+    arguments: { ref: "../../../etc/passwd" },
+  });
+  pass("retrieve_context rejects a malformed ref", badRef.isError === true);
+  const unknownRef = await client.callTool({
+    name: "retrieve_context",
+    arguments: { ref: "cf_0000000000000000" },
+  });
+  pass("retrieve_context flags an unknown ref", unknownRef.isError === true);
+  const badDir = await client.callTool({
+    name: "scan_local_codebase",
+    arguments: { path: path.join(os.tmpdir(), "mm-definitely-missing-dir") },
+  });
+  pass(
+    "scan_local_codebase flags a missing directory",
+    badDir.isError === true && firstText(badDir).includes("not found"),
+    firstText(badDir),
+  );
+  const both = await client.callTool({
+    name: "get_optimized_context",
+    arguments: { text: "x", filePath: "/tmp/whatever" },
+  });
+  pass("get_optimized_context rejects text + filePath together", both.isError === true);
+
   // --- get_optimized_context (code) ---
   const codeSample = `
 // this comment should vanish

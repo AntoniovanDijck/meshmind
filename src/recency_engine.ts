@@ -16,6 +16,8 @@
  *   lemmy       → lemmy.world api/v3/search
  */
 
+import { replaceTags } from "./crusher.js";
+
 export type Source =
   | "hackernews"
   | "reddit"
@@ -83,8 +85,40 @@ export interface ResearchResult {
   errors: Record<string, string>;
 }
 
-const UA = "Mozilla/5.0 (compatible; meshmind/1.0; +https://example.invalid/meshmind)";
+const UA = "Mozilla/5.0 (compatible; meshmind; +https://github.com/AntoniovanDijck/meshmind)";
 const DEFAULT_TIMEOUT_MS = 20_000;
+/** Upper bound on any single response body, so one source can't exhaust memory. */
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+/** Read a response body, aborting once it exceeds MAX_RESPONSE_BYTES. */
+async function readCapped(res: Response, url: string): Promise<string> {
+  if (!res.body) return await res.text();
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      throw new Error(`response over ${MAX_RESPONSE_BYTES} bytes for ${url}`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Only http(s) links are passed on to the agent (no javascript:/data:/file:). */
+function safeUrl(u: unknown): string {
+  if (typeof u !== "string") return "";
+  try {
+    const parsed = new URL(u);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
 
 async function httpGet(url: string, accept = "application/json"): Promise<string> {
   const ctrl = new AbortController();
@@ -96,7 +130,7 @@ async function httpGet(url: string, accept = "application/json"): Promise<string
       redirect: "follow",
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-    return await res.text();
+    return await readCapped(res, url);
   } finally {
     clearTimeout(t);
   }
@@ -106,9 +140,15 @@ function daysAgoUnix(days: number): number {
   return Math.floor((Date.now() - days * 86_400_000) / 1000);
 }
 
+/** True when a timestamp is inside the trailing window (unknown dates pass). */
+function inWindow(when: unknown, windowDays: number): boolean {
+  if (when == null) return true;
+  const t = new Date(when as string | number).getTime();
+  return Number.isNaN(t) || t >= Date.now() - windowDays * 86_400_000;
+}
+
 function stripTags(s: string): string {
-  return s
-    .replace(/<[^>]+>/g, " ")
+  return replaceTags(s)
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -184,7 +224,7 @@ async function fetchRedditJson(
     q: topic,
     sort: "new",
     limit: String(limit),
-    t: windowDays <= 7 ? "week" : windowDays <= 31 ? "month" : "year",
+    t: redditRange(windowDays),
     restrict_sr: "false",
   });
   const body = await httpGet(`https://www.reddit.com/search.json?${params}`);
@@ -205,9 +245,20 @@ async function fetchRedditJson(
     }));
 }
 
-async function fetchRedditRss(topic: string, limit: number): Promise<ResearchItem[]> {
+function redditRange(windowDays: number): string {
+  return windowDays <= 7 ? "week" : windowDays <= 31 ? "month" : "year";
+}
+
+async function fetchRedditRss(
+  topic: string,
+  windowDays: number,
+  limit: number,
+): Promise<ResearchItem[]> {
   // Keyless RSS search — the residential-safe fallback when .json 403s.
-  const url = `https://www.reddit.com/search.rss?q=${encodeURIComponent(topic)}&sort=new&limit=${limit}`;
+  const url =
+    `https://www.reddit.com/search.rss?q=${encodeURIComponent(topic)}` +
+    `&sort=new&limit=${limit}&t=${redditRange(windowDays)}`;
+  const cutoff = daysAgoUnix(windowDays) * 1000;
   const body = await httpGet(url, "application/rss+xml, application/xml, text/xml");
   const items: ResearchItem[] = [];
   const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
@@ -218,6 +269,8 @@ async function fetchRedditRss(topic: string, limit: number): Promise<ResearchIte
     const link = (entry.match(/<link[^>]*href="([^"]+)"/) || [])[1] ?? "";
     const updated = (entry.match(/<updated>([\s\S]*?)<\/updated>/) || [])[1];
     const content = (entry.match(/<content[^>]*>([\s\S]*?)<\/content>/) || [])[1] ?? "";
+    const when = updated ? Date.parse(updated) : NaN;
+    if (!Number.isNaN(when) && when < cutoff) continue; // outside the window
     items.push({
       source: "reddit",
       title: stripTags(title),
@@ -240,7 +293,7 @@ async function fetchReddit(
   } catch {
     /* fall through to RSS */
   }
-  return fetchRedditRss(topic, limit);
+  return fetchRedditRss(topic, windowDays, limit);
 }
 
 /* ---- GitHub ------------------------------------------------------------- */
@@ -266,9 +319,11 @@ async function fetchGitHub(
 }
 
 /* ---- Web (DuckDuckGo HTML) ---------------------------------------------- */
-async function fetchWeb(topic: string, limit: number): Promise<ResearchItem[]> {
+async function fetchWeb(topic: string, windowDays: number, limit: number): Promise<ResearchItem[]> {
+  // DuckDuckGo's date filter only knows day/week/month/year buckets.
+  const df = windowDays <= 1 ? "d" : windowDays <= 7 ? "w" : windowDays <= 31 ? "m" : "y";
   const body = await httpGet(
-    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(topic)}`,
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(topic)}&df=${df}`,
     "text/html",
   );
   const items: ResearchItem[] = [];
@@ -277,14 +332,25 @@ async function fetchWeb(topic: string, limit: number): Promise<ResearchItem[]> {
   while ((m = re.exec(body)) !== null && items.length < limit) {
     let href = m[1];
     const dec = href.match(/uddg=([^&]+)/);
-    if (dec) href = decodeURIComponent(dec[1]);
+    if (dec) {
+      try {
+        href = decodeURIComponent(dec[1]);
+      } catch {
+        continue; // malformed redirect target — skip the result, keep the source
+      }
+    }
+    if (href.startsWith("//")) href = "https:" + href;
     items.push({ source: "web", title: stripTags(m[2]), url: href, text: "" });
   }
   return items;
 }
 
 /* ---- Lobsters ----------------------------------------------------------- */
-async function fetchLobsters(topic: string, limit: number): Promise<ResearchItem[]> {
+async function fetchLobsters(
+  topic: string,
+  windowDays: number,
+  limit: number,
+): Promise<ResearchItem[]> {
   // search.json is flaky (400s on many queries); the newest.json feed is stable
   // and keyless. Pull the recent firehose and filter to topic tokens locally.
   const arr: any[] = JSON.parse(await httpGet("https://lobste.rs/newest.json"));
@@ -295,6 +361,7 @@ async function fetchLobsters(topic: string, limit: number): Promise<ResearchItem
   };
   return (Array.isArray(arr) ? arr : [])
     .filter(match)
+    .filter((s) => inWindow(s.created_at, windowDays))
     .slice(0, limit)
     .map((s) => ({
       source: "lobsters" as const,
@@ -355,19 +422,25 @@ async function fetchStackOverflow(
 }
 
 /* ---- Lemmy -------------------------------------------------------------- */
-async function fetchLemmy(topic: string, limit: number): Promise<ResearchItem[]> {
+async function fetchLemmy(
+  topic: string,
+  windowDays: number,
+  limit: number,
+): Promise<ResearchItem[]> {
   const url = `https://lemmy.world/api/v3/search?q=${encodeURIComponent(topic)}&type_=Posts&sort=New&limit=${limit}`;
   const posts: any[] = JSON.parse(await httpGet(url)).posts ?? [];
-  return posts.map((p) => ({
-    source: "lemmy" as const,
-    title: p.post?.name ?? "(untitled)",
-    url: p.post?.url || p.post?.ap_id,
-    text: stripTags(p.post?.body ?? "").slice(0, 800),
-    score: p.counts?.score,
-    comments: p.counts?.comments,
-    author: p.creator?.name,
-    createdAt: p.post?.published,
-  }));
+  return posts
+    .filter((p) => inWindow(p.post?.published, windowDays))
+    .map((p) => ({
+      source: "lemmy" as const,
+      title: p.post?.name ?? "(untitled)",
+      url: p.post?.url || p.post?.ap_id,
+      text: stripTags(p.post?.body ?? "").slice(0, 800),
+      score: p.counts?.score,
+      comments: p.counts?.comments,
+      author: p.creator?.name,
+      createdAt: p.post?.published,
+    }));
 }
 
 /* ---- Dev.to ------------------------------------------------------------- */
@@ -494,11 +567,11 @@ const FETCHERS: Record<Source, (t: string, w: number, l: number) => Promise<Rese
   hackernews: fetchHackerNews,
   reddit: fetchReddit,
   github: fetchGitHub,
-  web: (t, _w, l) => fetchWeb(t, l),
-  lobsters: (t, _w, l) => fetchLobsters(t, l),
+  web: fetchWeb,
+  lobsters: fetchLobsters,
   bluesky: fetchBluesky,
   stackoverflow: fetchStackOverflow,
-  lemmy: (t, _w, l) => fetchLemmy(t, l),
+  lemmy: fetchLemmy,
   devto: fetchDevto,
   github_issues: fetchGitHubIssues,
   mastodon: fetchMastodon,
@@ -523,14 +596,30 @@ function relevanceScore(topicTokens: Set<string>, item: ResearchItem): number {
   return Math.round((hit / topicTokens.size) * 100) / 100;
 }
 
-function normalizeUrl(u: string): string {
-  return u
-    .replace(/[#?].*$/, "")
-    .replace(/\/+$/, "")
-    .toLowerCase();
+const TRACKING_PARAM = /^(utm_\w+|ref|ref_src|ref_source|source|fbclid|gclid|si|share_id)$/i;
+
+/**
+ * Canonical form for dedupe. The query string is part of a page's identity
+ * (`item?id=1` vs `item?id=2`, `watch?v=…`), so only the fragment and known
+ * tracking parameters are dropped — never the whole query.
+ */
+export function normalizeUrl(u: string): string {
+  try {
+    const url = new URL(u);
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (TRACKING_PARAM.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    const query = url.searchParams.toString();
+    const pathname = url.pathname.replace(/\/+$/, "");
+    return `${url.host.replace(/^www\./, "")}${pathname}${query ? `?${query}` : ""}`;
+  } catch {
+    return u.replace(/#.*$/, "").replace(/\/+$/, "").toLowerCase();
+  }
 }
 
-function dedupe(items: ResearchItem[]): ResearchItem[] {
+export function dedupe(items: ResearchItem[]): ResearchItem[] {
   const seenUrl = new Set<string>();
   const seenTitle = new Set<string>();
   const out: ResearchItem[] = [];
@@ -710,8 +799,9 @@ export async function research(
 
   let items: ResearchItem[] = [];
   settled.forEach((r, i) => {
-    if (r.status === "fulfilled") items.push(...r.value);
-    else errors[sources[i]] = String(r.reason?.message ?? r.reason);
+    if (r.status === "fulfilled") {
+      for (const it of r.value) items.push({ ...it, url: safeUrl(it.url) });
+    } else errors[sources[i]] = String(r.reason?.message ?? r.reason);
   });
 
   // Relevance scoring, then dedupe, then fuse (theme clustering + corroboration
