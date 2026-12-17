@@ -58,6 +58,14 @@ npm run test:network
 - **A new language for the mapper** → extend `astgrep.ts` (install the
   `@ast-grep/lang-*` grammar) or the TS-compiler path in `mapper.ts`.
 
+## Releasing
+
+Releases are automated. Bump `version` in `package.json` (and `server.json`),
+move the `[Unreleased]` changelog entries under the new version, and merge.
+`.github/workflows/publish.yml` then publishes any version on `main` that is
+not on npm yet (via npm trusted publishing, no stored token), tags it, and
+creates the GitHub release.
+
 ## Reporting bugs / requesting features
 
 Open a [GitHub issue](https://github.com/AntoniovanDijck/meshmind/issues) with a

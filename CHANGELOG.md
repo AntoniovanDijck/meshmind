@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [1.2.0] - 2026-12-17
+
 Security and correctness pass. No tools were added or removed.
 
 ### Security
@@ -130,5 +134,6 @@ A single MCP server merging three context-engineering pillars.
 - ESLint (flat config) + Prettier with `lint` / `format` / `format:check`
   scripts, enforced in CI; `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md`.
 
-[Unreleased]: https://github.com/AntoniovanDijck/meshmind/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/AntoniovanDijck/meshmind/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/AntoniovanDijck/meshmind/compare/v1.1.0...v1.2.0
 [1.0.0]: https://github.com/AntoniovanDijck/meshmind/releases/tag/v1.0.0

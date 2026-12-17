@@ -1,14 +1,10 @@
+# Security updates only: `open-pull-requests-limit: 0` turns off routine
+# version-bump PRs, while Dependabot security updates (if enabled in the
+# repository settings) still open a PR when a dependency has an advisory.
 version: 2
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      dev-dependencies:
-        dependency-type: development
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: monthly
+    open-pull-requests-limit: 0
