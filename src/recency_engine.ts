@@ -21,6 +21,7 @@
  */
 
 import { replaceTags } from "./crusher.js";
+import { getCache, putCache } from "./store.js";
 import { bm25, clusterBySimilarity, jaccard, mmrOrder, percentileWithin, rrf } from "./ranking.js";
 
 export type Source =
@@ -78,6 +79,15 @@ export interface Entity {
   sources: Source[]; // distinct sources mentioning it
 }
 
+/** An entity mentioned unusually often in the last 7 days of the window. */
+export interface Trend {
+  term: string;
+  recent: number; // dated items in the last 7 days mentioning it
+  earlier: number; // dated items earlier in the window
+  /** Mentions per day recently ÷ per day earlier (add-one smoothed). */
+  ratio: number;
+}
+
 export interface ResearchResult {
   topic: string;
   windowDays: number;
@@ -86,7 +96,9 @@ export interface ResearchResult {
   itemCount: number;
   items: ResearchItem[];
   entities: Entity[]; // salient named entities / keywords across results
+  trending: Trend[]; // entities rising in the last 7 days (burst detection)
   themes: Theme[];
+  cached?: boolean; // served from the local TTL cache
   errors: Record<string, string>;
 }
 
@@ -707,9 +719,18 @@ const ENTITY_FILLER = new Set([
   "article",
 ]);
 
-function extractEntities(items: ResearchItem[], topic: string): Entity[] {
+function extractEntities(
+  items: ResearchItem[],
+  topic: string,
+): {
+  entities: Entity[];
+  itemsByTerm: Map<string, Set<ResearchItem>>;
+  display: Map<string, string>;
+} {
   const topicTokens = tokenize(topic);
   const byTerm = new Map<string, { count: number; sources: Set<Source> }>();
+  const itemsByTerm = new Map<string, Set<ResearchItem>>();
+  let current: ResearchItem | null = null;
 
   const bump = (raw: string, src: Source) => {
     const term = raw.trim();
@@ -722,6 +743,11 @@ function extractEntities(items: ResearchItem[], topic: string): Entity[] {
     e.count++;
     e.sources.add(src);
     byTerm.set(key, e);
+    if (current) {
+      const set = itemsByTerm.get(key) ?? new Set<ResearchItem>();
+      set.add(current);
+      itemsByTerm.set(key, set);
+    }
     // preserve a display-cased variant
     if (!display.has(key)) display.set(key, term);
   };
@@ -731,6 +757,7 @@ function extractEntities(items: ResearchItem[], topic: string): Entity[] {
   const techToken = /\b([a-z]+[A-Z]\w+|\w+(?:[._-]\w+)+|v?\d+\.\d+(?:\.\d+)?)\b/g;
 
   for (const it of items) {
+    current = it;
     const hay = `${it.title} ${it.text}`;
     let m: RegExpExecArray | null;
     properNoun.lastIndex = 0;
@@ -739,11 +766,52 @@ function extractEntities(items: ResearchItem[], topic: string): Entity[] {
     while ((m = techToken.exec(hay)) !== null) bump(m[1], it.source);
   }
 
-  return [...byTerm.entries()]
+  const entities = [...byTerm.entries()]
     .map(([key, v]) => ({ term: display.get(key)!, count: v.count, sources: [...v.sources] }))
     .filter((e) => e.count >= 2 || e.sources.length >= 2)
     .sort((a, b) => b.sources.length * 5 + b.count - (a.sources.length * 5 + a.count))
     .slice(0, 15);
+  return { entities, itemsByTerm, display };
+}
+
+const RECENT_DAYS = 7;
+
+/**
+ * Burst detection, simplified from Kleinberg (KDD 2002) to a two-state rate
+ * comparison: mentions per day in the last 7 days against the rest of the
+ * window, add-one smoothed. A term trends when it has ≥ 2 recent items and at
+ * least doubled its rate. Needs a window longer than 7 days.
+ */
+export function detectTrends(
+  itemsByTerm: Map<string, Set<ResearchItem>>,
+  display: Map<string, string>,
+  windowDays: number,
+  now = Date.now(),
+): Trend[] {
+  if (windowDays <= RECENT_DAYS) return [];
+  const cut = now - RECENT_DAYS * 86_400_000;
+  const earlierDays = windowDays - RECENT_DAYS;
+  const out: Trend[] = [];
+  for (const [key, set] of itemsByTerm) {
+    let recent = 0;
+    let earlier = 0;
+    for (const it of set) {
+      const t = it.createdAt ? Date.parse(it.createdAt) : NaN;
+      if (!Number.isFinite(t)) continue;
+      if (t >= cut) recent++;
+      else earlier++;
+    }
+    if (recent < 2) continue;
+    const ratio = (recent + 1) / RECENT_DAYS / ((earlier + 1) / earlierDays);
+    if (ratio < 2) continue;
+    out.push({
+      term: display.get(key) ?? key,
+      recent,
+      earlier,
+      ratio: Math.round(ratio * 10) / 10,
+    });
+  }
+  return out.sort((a, b) => b.ratio - a.ratio || b.recent - a.recent).slice(0, 8);
 }
 
 /* ---- fusion: cross-source theme clustering ------------------------------ */
@@ -839,6 +907,19 @@ export interface ResearchOptions {
   windowDays?: number;
   sources?: Source[];
   perSource?: number;
+  /** Skip the TTL cache and fetch fresh. */
+  fresh?: boolean;
+}
+
+/**
+ * Seconds a research result stays fresh in the local cache. Repeating a
+ * question inside a session is then free and spares public APIs' rate
+ * limits. MESHMIND_RESEARCH_TTL=0 turns the cache off.
+ */
+function researchTtlMs(): number {
+  const raw = process.env.MESHMIND_RESEARCH_TTL;
+  const secs = raw === undefined || raw === "" ? 3600 : Number(raw);
+  return Number.isFinite(secs) && secs > 0 ? secs * 1000 : 0;
 }
 
 /** Run recency research across sources in parallel; rerank + dedupe; never throws. */
@@ -849,6 +930,18 @@ export async function research(
   const windowDays = options.windowDays ?? 30;
   const sources = options.sources ?? ALL_SOURCES;
   const perSource = options.perSource ?? 10;
+
+  const ttl = researchTtlMs();
+  const cacheKey = JSON.stringify([
+    topic.trim().toLowerCase(),
+    windowDays,
+    [...sources].sort(),
+    perSource,
+  ]);
+  if (ttl > 0 && !options.fresh) {
+    const hit = getCache<ResearchResult>("research", cacheKey, ttl);
+    if (hit) return { ...hit, cached: true };
+  }
 
   const errors: Record<string, string> = {};
   const settled = await Promise.allSettled(
@@ -867,11 +960,12 @@ export async function research(
   items = dedupe(items);
   scoreRelevance(topic, items);
 
-  const entities = extractEntities(items, topic);
+  const { entities, itemsByTerm, display } = extractEntities(items, topic);
+  const trending = detectTrends(itemsByTerm, display, windowDays);
   const { themes, boost } = fuse(items);
   items = rankItems(items, boost);
 
-  return {
+  const result: ResearchResult = {
     topic,
     windowDays,
     fetchedAt: new Date().toISOString(),
@@ -879,21 +973,34 @@ export async function research(
     itemCount: items.length,
     items,
     entities,
+    trending,
     themes,
     errors,
   };
+  // Don't cache a run where everything failed (offline, blocked): retry next time.
+  if (ttl > 0 && items.length > 0) putCache("research", cacheKey, result);
+  return result;
 }
 
 export function researchToText(result: ResearchResult): string {
   const lines: string[] = [
     `# Research: ${result.topic} (last ${result.windowDays} days)`,
-    `fetched=${result.fetchedAt} items=${result.itemCount} sources=[${result.sources.join(",")}]`,
+    `fetched=${result.fetchedAt}${result.cached ? " (cached)" : ""} items=${result.itemCount} sources=[${result.sources.join(",")}]`,
     ``,
   ];
   if (result.entities.length) {
     lines.push(`## Key entities`);
     lines.push(
       result.entities.map((e) => `${e.term}(${e.count}/${e.sources.length}src)`).join(", "),
+    );
+    lines.push("");
+  }
+  if (result.trending?.length) {
+    lines.push(`## Trending (last 7 days vs. earlier in the window)`);
+    lines.push(
+      result.trending
+        .map((t) => `${t.term} ↑${t.ratio}x (${t.recent} recent / ${t.earlier} earlier)`)
+        .join(", "),
     );
     lines.push("");
   }

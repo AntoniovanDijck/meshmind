@@ -57,15 +57,16 @@ Agent:  crush_file → targetTokens=400 (auto-escalation)
 Real AST dependency       Last-N-days signal from       Reversible compression
 & call graph              12 keyless public sources     with exact BPE counts
 
-TS/JS via TypeScript      HN · Reddit · GitHub          8 composable algorithms
-compiler API              Lobsters · Bluesky            strip · dedup · truncate
-                          Stack Overflow · Lemmy        json-min · skeleton
-Python/Go/Rust via        Dev.to · Mastodon             stopwords · summarize
+TS/JS via TypeScript      HN · Reddit · GitHub          11 composable algorithms
+compiler API              Lobsters · Bluesky            skeleton · focus (query)
+                          Stack Overflow · Lemmy        near-dedup (MinHash)
+Python/Go/Rust via        Dev.to · Mastodon             json-sample · summarize
 ast-grep/tree-sitter      YouTube (via Piped)
 
 Community clustering      BM25 + rank fusion (RRF)      LRU-bounded reversible
 Cycle/hub detection       MMR diversity, themes         cache — get originals
-Mermaid/JSON export       Entity extraction             back anytime via ref
+Mermaid/JSON export       Entities + trending terms     back anytime via ref
+repo_map: PageRank        Local TTL cache               fact-retention benchmark
 ```
 
 The killer combo: pipe research output **straight through the compressor** — agent reads the signal, not the token bill.
@@ -120,6 +121,7 @@ All optional, set as environment variables in your MCP client config:
 | `MESHMIND_HOME` | `~/.meshmind` | Where originals and lifetime stats are stored. |
 | `MESHMIND_CACHE_MAX` | `500` | Max stored originals (least recently used are evicted). |
 | `MESHMIND_MAX_INPUT_BYTES` | `5242880` (5 MB) | Largest `text` or file accepted by the compression tools. |
+| `MESHMIND_RESEARCH_TTL` | `3600` | Seconds a research result is served from the local cache. `0` turns the cache off. |
 
 ```json
 {
@@ -195,15 +197,40 @@ graph LR
 
 ---
 
+### `repo_map`
+
+`{ path, targetTokens?, focus?, maxFiles? }` — the most important signatures of a repo, within a token budget.
+
+- Ranks files with **PageRank** over the reference graph (who imports/calls whom) and hands each file's rank to the symbols other files actually use — the approach of Aider's repo map.
+- `focus: ["src/auth.ts"]` turns it into **personalized PageRank**: the map centres on the files you are editing and their neighbours.
+- Signatures come from the same parsers as `skeleton` (bodies shown as `{ … }`). Default budget 1,000 tokens.
+
+```
+# Repo map — /path/to/meshmind/src
+[meshmind] 27/260 symbols, 597/600 tok
+
+recency_engine.ts:
+│ export function scoreRelevance(topic: string, items: ResearchItem[]): void { … }
+│ export async function research(topic: string, options: ResearchOptions = {}): Promise<ResearchResult> { … }
+ranking.ts:
+│ export function bm25(query: string[], docs: string[][], k1 = 1.2, b = 0.75): number[] { … }
+│ export function rrf(signals: Signal[], k = RRF_K): number[] { … }
+…
+```
+
+---
+
 ### `research_last_30_days`
 
-`{ topic, windowDays?, sources?, perSource?, compress? }` — multi-source community signal.
+`{ topic, windowDays?, sources?, perSource?, compress?, fresh? }` — multi-source community signal.
 
 - **12 keyless sources:** `hackernews`, `reddit`, `github`, `github_issues`, `web`, `lobsters`, `bluesky`, `stackoverflow`, `lemmy`, `devto`, `mastodon`, `youtube`
 - Entity extraction — surfaces salient names, libs, keywords
 - Cross-source fusion — clusters results into themes (order-independent union-find on title similarity), boosts items corroborated by ≥2 independent sources
 - Ranking from the retrieval literature — BM25 relevance, engagement as a percentile *within each source* (so GitHub stars can't drown out a Lobsters post), recency, and corroboration, merged with Reciprocal Rank Fusion and diversified with MMR
 - Fail-soft — a blocked source returns nothing instead of crashing the run
+- **Trending** — entities mentioned at least twice as often per day in the last 7 days as earlier in the window (a simple form of burst detection)
+- **Cached** for an hour under `MESHMIND_HOME` (`MESHMIND_RESEARCH_TTL`); `fresh: true` bypasses it
 - `compress: true` — pipes result through the crusher before returning
 
 - `windowDays` up to 365, `perSource` up to 50. Sources without a date filter of their own (`web`, `devto`) are best-effort on the window.
@@ -230,15 +257,18 @@ date: 2026-06-02T14:11:00.000Z
 
 ### `get_optimized_context`
 
-`{ text? | filePath?, mode?, targetTokens?, algorithms?, maxLines?, summarize?, summarizer?, preview? }` — reversible compression.
+`{ text? | filePath?, mode?, targetTokens?, algorithms?, maxLines?, query?, summarize?, summarizer?, preview? }` — reversible compression.
 
 **Three ways to drive it:**
-- **Budget mode** — set `targetTokens` and MeshMind auto-escalates the pipeline (lossless-ish → skeleton for code → stopwords → summarize → truncate) until the output fits. Returns an escalation log so you see how it got there.
+- **Budget mode** — set `targetTokens` and MeshMind auto-escalates the pipeline (lossless-ish → query focus → JSON sampling + near-dedup → skeleton for code → stopwords → summarize → truncate) until the output fits. Returns an escalation log so you see how it got there.
 - **Explicit** — pick your own `algorithms`.
 - **Default** — leave both for the sensible lossless-ish pipeline.
 
 Other options:
-- **Algorithms (composable):** `strip` · `whitespace` · `line-dedup` · `json-min` · `skeleton` · `truncate` · `stopwords` · `summarize`
+- **`query`** — say what you need ("why does the retry loop give up?"). MeshMind scores blocks (paragraphs, code blocks, or line groups for logs) with BM25 and keeps the relevant ones **whole**; with `targetTokens` it fills the budget by relevance per token. Works on `crush_file` too.
+- **Algorithms (composable):** `strip` · `whitespace` · `line-dedup` · `json-min` · `json-sample` · `near-dedup` · `focus` · `skeleton` · `truncate` · `stopwords` · `summarize`
+- **`json-sample`** — big JSON arrays shrink to their first/last items, every error-looking item, numeric outliers (> 3σ) and a count of what was dropped.
+- **`near-dedup`** — MinHash + LSH over word shingles drops blocks that are near-copies of an earlier block (the RAG-concatenation case).
 - **`skeleton`** (code) — keeps imports, types, classes and signatures, collapses function bodies to `{ … }` (`...` in Python). TS/JS via the TypeScript compiler, Python/Go/Rust via ast-grep, other brace languages via a conservative fallback. On this repo's source it saves ~85% while keeping every name.
 - **Modes:** `code` · `web` · `auto`
 - `summarize: true` — local extractive summary; add `summarizer: "host"` for an abstractive one via MCP sampling (deprecated in MCP 2026-07-28, falls back to local)
@@ -376,11 +406,18 @@ payloads — not mocked. **Default pipeline** is deliberately conservative
 | Verbose log (2k lines) | 52,999 | 45,399 | 14.3% | 26 ms |
 | JSON array (2k objects) | 149,998 | 90,000 | **40.0%** | 47 ms |
 | RAG concat (200 chunks) | 18,000 | 17,800 | 1.1% | 5 ms |
-| Source code + `skeleton` | 44,817 | 6,867 | **84.7%** | 120 ms |
+
 
 The default pipeline only removes low-risk noise — that's why near-duplicate
-prose barely moves. **Budget mode** is where the savings
-live: it escalates through lossy stages until your target is hit.
+prose barely moves. The content-aware steps are where the savings live:
+
+| Fixture | Orig tokens | Crushed | Saved | Time |
+|---|---:|---:|---:|---:|
+| Source code + `skeleton` | 53,063 | 7,849 | **85.2%** | 161 ms |
+| RAG concat + `near-dedup` | 18,000 | 102 | **99.4%** | 36 ms |
+| JSON array + `json-sample` | 149,998 | 266 | **99.8%** | 41 ms |
+
+**Budget mode** escalates through lossy stages until your target is hit.
 
 | Target | Result | Hit? | Time |
 |---:|---:|:---:|---:|
@@ -389,8 +426,25 @@ live: it escalates through lossy stages until your target is hit.
 | 400 | 353 | ✓ | 131 ms |
 | 150 | 126 | ✓ | 113 ms |
 
-*(52,999-token verbose log → any budget you ask for.)* Reproduce with
-`npm run benchmark`.
+*(52,999-token verbose log → any budget you ask for.)*
+
+### Does the meaning survive? Fact retention
+
+Savings are worthless if the facts are gone. The benchmark plants facts
+("needles") in each fixture and counts how many survive:
+
+| Fixture | Pipeline | Out tokens | Facts kept |
+|---|---|---:|:---:|
+| Log, 53k tok + 3 incidents | budget 400 | 353 | 0/3 |
+| Log, 53k tok + 3 incidents | budget 400 + `query` | 298 | **3/3** |
+| JSON 2k rows + 3 anomalies | `json-sample` | 360 | **3/3** |
+| RAG 200 chunks + 2 facts | `near-dedup` | 137 | **2/2** |
+| Source code, 58 exported functions | `skeleton` | 7,849 | **58/58** |
+| Source code, 58 exported functions | budget 2,000 | 2,000 | 47/58 |
+
+The lesson: a budget without a `query` keeps the head and tail of a log and
+loses what's in between; tell MeshMind what you're looking for. Reproduce
+everything with `npm run benchmark`.
 
 ## Build & test
 
@@ -411,18 +465,22 @@ Live network sources are **opt-in** (`RUN_NETWORK_TESTS=1`) so the default suite
 ```
 src/
   crusher.ts          # compression pipeline + budget escalation    ← headroom
+  skeleton.ts         # code → signatures (TS compiler / ast-grep)
+  textops.ts          # near-dedup (MinHash), json-sample, query focus
+  ranking.ts          # BM25, Reciprocal Rank Fusion, MMR, clustering
+  repomap.ts          # PageRank repo map within a token budget     ← aider
   store.ts            # persistent reversible store + lifetime stats
   guard.ts            # path allowlist, secret-file filter, input size caps
   mapper.ts           # collect → extract → graph → cluster/analyze ← graphify
   astgrep.ts          # multi-language AST (Python/Go/Rust)         ← graphify
   recency_engine.ts   # parallel keyless source fetchers + fusion   ← last30days
-  server.ts           # MCP server: registers the 7 tools
+  server.ts           # MCP server: registers the 8 tools
   benchmark.ts        # reproducible compression benchmarks
   test-unit.ts        # deterministic offline unit tests
   test-client.ts      # MCP integration tests over stdio
 ```
 
-Runtime dependencies: `@modelcontextprotocol/sdk`, `zod`, `gpt-tokenizer` (exact BPE counts), `typescript` (TS/JS AST), `@ast-grep/napi` + `@ast-grep/lang-{python,go,rust}` (multi-language AST). Networking uses the Node stdlib `fetch`. Summarization delegates to the host LLM via MCP sampling — no ONNX, no model downloads.
+Runtime dependencies: `@modelcontextprotocol/sdk`, `zod`, `gpt-tokenizer` (exact BPE counts), `typescript` (TS/JS AST), `@ast-grep/napi` + `@ast-grep/lang-{python,go,rust}` (multi-language AST). Networking uses the Node stdlib `fetch`. Summarization is local and extractive (host-LLM sampling is opt-in) — no ONNX, no model downloads.
 
 ---
 

@@ -20,6 +20,10 @@ const { scanCodebase, exportMermaid } = await import("./mapper.js");
 const { normalizeUrl, dedupe, rankItems, fuse, scoreRelevance } =
   await import("./recency_engine.js");
 const { skeleton, outline } = await import("./skeleton.js");
+const { nearDedupe, sampleJson, focusOnQuery } = await import("./textops.js");
+const { pagerank, buildRepoMap } = await import("./repomap.js");
+const { putCache, getCache } = await import("./store.js");
+const { detectTrends } = await import("./recency_engine.js");
 const { rrf, mmrOrder, bm25, percentileWithin, clusterBySimilarity, ranksDesc } =
   await import("./ranking.js");
 const { readTextFile, resolveDir, isSensitive, GuardError } = await import("./guard.js");
@@ -448,6 +452,135 @@ async function main() {
     "fuse: corroborated theme across two sources",
     themes.some((t) => t.corroborated && t.sources.length === 2),
     JSON.stringify(themes),
+  );
+
+  // --- near-dedup / json-sample / focus ---
+  const para =
+    "The Model Context Protocol lets agents connect to tools and data sources over stdio or HTTP.";
+  const ragText =
+    Array.from({ length: 30 }, (_, i) => `[chunk ${i}]\n${para} ${para}`).join("\n\n") +
+    "\n\nA unique fact: the launch moved to the ninth of March because of the audit.";
+  const nd = nearDedupe(ragText);
+  pass(
+    "nearDedupe drops near-copies, keeps the unique block",
+    countTokens(nd) < countTokens(ragText) / 10 && nd.includes("ninth of March"),
+    `${countTokens(ragText)}→${countTokens(nd)}`,
+  );
+  pass(
+    "nearDedupe leaves distinct text alone",
+    nearDedupe("alpha beta\n\ngamma delta") === "alpha beta\n\ngamma delta",
+  );
+  const rows = Array.from({ length: 500 }, (_, i) => ({
+    id: i,
+    ms: i === 321 ? 90_000 : 10 + (i % 5),
+    error: i === 77 ? "boom" : null,
+  }));
+  const sj = sampleJson(JSON.stringify(rows));
+  pass(
+    "sampleJson keeps boundaries, errors and outliers",
+    sj.includes('"id":0,') &&
+      sj.includes('"id":499') &&
+      sj.includes('"id":77') &&
+      sj.includes('"id":321') &&
+      sj.includes("omitted") &&
+      JSON.parse(sj).length < 20,
+  );
+  pass("sampleJson ignores non-JSON", sampleJson("not json [") === "not json [");
+  const doc = Array.from({ length: 12 }, (_, i) =>
+    i === 7
+      ? "The retry policy uses exponential backoff with jitter capped at thirty seconds for every client."
+      : `Section ${i} talks about colour palettes, typography choices and spacing rules for the marketing site.`,
+  ).join("\n\n");
+  const fo = focusOnQuery(doc, "retry backoff", { countTokens, budgetTokens: 60 });
+  pass(
+    "focusOnQuery keeps the relevant block within budget",
+    fo.includes("exponential backoff") && countTokens(fo) < countTokens(doc) / 2,
+    fo.slice(0, 120),
+  );
+  const logText = Array.from({ length: 300 }, (_, i) =>
+    i === 211 ? "ERROR disk /dev/sda1 full on db-primary" : `INFO request ${i} ok in ${i % 9}ms`,
+  ).join("\n");
+  const logBudget = crushToBudget(logText, 120, { query: "disk full", reversible: false });
+  pass(
+    "budget + query keeps a needle in a log",
+    logBudget.hitBudget && logBudget.text.includes("/dev/sda1 full"),
+    logBudget.escalation.join(" | "),
+  );
+
+  // --- repo map ---
+  const pr = pagerank(
+    ["a", "b", "c"],
+    new Map([
+      ["a", new Map([["c", 1]])],
+      ["b", new Map([["c", 1]])],
+    ]),
+  );
+  const prSum = [...pr.values()].reduce((x, y) => x + y, 0);
+  pass(
+    "pagerank sums to 1 and ranks the shared target first",
+    Math.abs(prSum - 1) < 1e-6 && pr.get("c")! > pr.get("a")!,
+  );
+  const prFocus = pagerank(["a", "b", "c"], new Map([["a", new Map([["b", 1]])]]), new Set(["a"]));
+  pass(
+    "personalized pagerank favours the focus and its neighbours",
+    prFocus.get("c")! < prFocus.get("b")!,
+  );
+  const srcMap = await scanCodebase(path.join(__dirname, "..", "src"));
+  const rmap = await buildRepoMap(srcMap, { targetTokens: 400, countTokens });
+  pass(
+    "repo map fits its budget and shows ranked signatures",
+    rmap.tokens <= 400 && rmap.shownSymbols > 5 && rmap.text.includes("{ … }"),
+    `${rmap.tokens} tok, ${rmap.shownSymbols}/${rmap.totalSymbols}`,
+  );
+  const rmapFocus = await buildRepoMap(srcMap, {
+    targetTokens: 200,
+    countTokens,
+    focus: ["ranking.ts"],
+  });
+  pass(
+    "repo map focus puts the focus file first",
+    rmapFocus.text.startsWith("ranking.ts:") || rmapFocus.text.startsWith("ranking.ts"),
+    rmapFocus.text.split("\n")[0],
+  );
+
+  // --- cache + trends ---
+  putCache("research", "k1", { a: 1 });
+  pass(
+    "cache round-trips and respects max age",
+    (getCache<{ a: number }>("research", "k1", 60_000)?.a ?? 0) === 1 &&
+      getCache("research", "k1", -1) === null &&
+      getCache("research", "missing") === null,
+  );
+  const nowT = Date.parse("2026-06-30T00:00:00Z");
+  const mk = (d: string) => ({
+    source: "reddit" as const,
+    title: "",
+    url: "",
+    text: "",
+    createdAt: d,
+  });
+  const trendItems = new Map([
+    [
+      "bun",
+      new Set([mk("2026-06-28T00:00:00Z"), mk("2026-06-29T00:00:00Z"), mk("2026-06-27T00:00:00Z")]),
+    ],
+    [
+      "deno",
+      new Set([
+        mk("2026-06-29T00:00:00Z"),
+        mk("2026-06-05T00:00:00Z"),
+        mk("2026-06-06T00:00:00Z"),
+        mk("2026-06-07T00:00:00Z"),
+        mk("2026-06-08T00:00:00Z"),
+        mk("2026-06-28T00:00:00Z"),
+      ]),
+    ],
+  ]);
+  const trends = detectTrends(trendItems, new Map([["bun", "Bun"]]), 30, nowT);
+  pass(
+    "detectTrends flags a burst, not a steady term",
+    trends.length === 1 && trends[0].term === "Bun" && trends[0].recent === 3,
+    JSON.stringify(trends),
   );
 
   // --- guard: filesystem arguments ---

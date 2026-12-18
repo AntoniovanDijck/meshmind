@@ -112,6 +112,10 @@ async function main() {
     bench("JSON array (2k objects)", bigJson(2000)),
     bench("HTML listing (1k rows)", htmlPage(1000)),
     bench("RAG concat (200 chunks)", ragConcat(200)),
+    bench("RAG concat + near-dedup", ragConcat(200), {
+      algorithms: ["strip", "whitespace", "line-dedup", "json-min", "near-dedup"],
+    }),
+    bench("JSON array + json-sample", bigJson(2000), { algorithms: ["json-min", "json-sample"] }),
     bench("source code (this repo)", await readSelf()),
     bench("source code + skeleton", await readSelf(), {
       mode: "code",
@@ -146,11 +150,158 @@ async function main() {
   }
   console.log("");
 
+  await factRetention();
+
   try {
     rmSync(process.env.MESHMIND_HOME!, { recursive: true, force: true });
   } catch {
     /* best-effort */
   }
+}
+
+/* ---- quality: fact retention ------------------------------------------- */
+/**
+ * Savings mean nothing if the facts are gone. Each fixture plants "needles"
+ * (facts a reader would need) and we count how many survive compression.
+ * This is a cheap, model-free proxy for the task-success evaluations used in
+ * the compression literature (e.g. ACON): a fact that is gone can't be used.
+ */
+interface RetentionCase {
+  name: string;
+  input: string;
+  needles: string[];
+  runs: { label: string; run: (input: string) => string }[];
+}
+
+function needleLog(): { input: string; needles: string[] } {
+  const lines = verboseLog(2000).split("\n");
+  const needles = [
+    "FATAL disk /dev/sda1 full (100%) on db-primary",
+    "user 48213 locked after 5 failed logins",
+    "migration 0042_add_index failed: duplicate key",
+  ];
+  lines.splice(400, 0, `ERROR  ${needles[0]}`);
+  lines.splice(1100, 0, `WARN   ${needles[1]}`);
+  lines.splice(1700, 0, `ERROR  ${needles[2]}`);
+  return { input: lines.join("\n"), needles };
+}
+
+function needleJson(): { input: string; needles: string[] } {
+  const arr = Array.from({ length: 2000 }, (_, i) => ({
+    id: i,
+    route: `/api/v1/items/${i}`,
+    status: i === 1337 ? 503 : 200,
+    latencyMs: i === 1500 ? 98_000 : 20 + (i % 15),
+    error: i === 642 ? "upstream timeout talking to billing" : null,
+  }));
+  return {
+    input: JSON.stringify(arr, null, 2),
+    needles: ['"id":1337', '"id":1500', "upstream timeout talking to billing"],
+  };
+}
+
+function needleRag(): { input: string; needles: string[] } {
+  const base = ragConcat(200).split("\n\n");
+  const needles = [
+    "The 2026-07-28 revision deprecates Sampling, Roots and Logging.",
+    "Servers SHOULD return tools in a deterministic order.",
+  ];
+  base.splice(57, 0, `[chunk x]\n${needles[0]}`);
+  base.splice(143, 0, `[chunk y]\n${needles[1]}`);
+  return { input: base.join("\n\n"), needles };
+}
+
+async function factRetention(): Promise<void> {
+  console.log("=== Fact retention (needles that survive compression) ===\n");
+  const code = await readSelf();
+  const codeNeedles = [...code.matchAll(/^export (?:async )?function (\w+)/gm)].map((m) => m[1]);
+  const log = needleLog();
+  const json = needleJson();
+  const rag = needleRag();
+  const budget =
+    (t: number, extra: object = {}) =>
+    (input: string) =>
+      crushToBudget(input, t, { reversible: false, ...extra }).text;
+
+  const cases: RetentionCase[] = [
+    {
+      name: "log + 3 incidents",
+      ...log,
+      runs: [
+        { label: "default", run: (i) => crush(i, { reversible: false }).text },
+        { label: "budget 400", run: budget(400) },
+        {
+          label: "budget 400 + query",
+          run: budget(400, { query: "disk full locked failed migration" }),
+        },
+      ],
+    },
+    {
+      name: "JSON 2k rows + 3 anomalies",
+      ...json,
+      runs: [
+        { label: "default", run: (i) => crush(i, { reversible: false }).text },
+        {
+          label: "json-sample",
+          run: (i) => crush(i, { reversible: false, algorithms: ["json-min", "json-sample"] }).text,
+        },
+      ],
+    },
+    {
+      name: "RAG 200 chunks + 2 facts",
+      ...rag,
+      runs: [
+        { label: "default", run: (i) => crush(i, { reversible: false }).text },
+        {
+          label: "near-dedup",
+          run: (i) =>
+            crush(i, { reversible: false, algorithms: ["whitespace", "line-dedup", "near-dedup"] })
+              .text,
+        },
+        { label: "budget 300", run: budget(300) },
+      ],
+    },
+    {
+      name: `source code, ${codeNeedles.length} exported fns`,
+      input: code,
+      needles: codeNeedles,
+      runs: [
+        {
+          label: "skeleton",
+          run: (i) =>
+            crush(i, {
+              reversible: false,
+              mode: "code",
+              language: ".ts",
+              algorithms: ["strip", "whitespace", "skeleton"],
+            }).text,
+        },
+        { label: "budget 2000", run: budget(2000, { mode: "code", language: ".ts" }) },
+      ],
+    },
+  ];
+
+  const rows: string[][] = [];
+  for (const c of cases) {
+    for (const r of c.runs) {
+      const out = r.run(c.input);
+      const kept = c.needles.filter((n) => out.includes(n)).length;
+      rows.push([
+        c.name,
+        r.label,
+        fmt(countTokens(c.input)),
+        fmt(countTokens(out)),
+        `${kept}/${c.needles.length}`,
+      ]);
+    }
+  }
+  const head = ["fixture", "pipeline", "orig tok", "out tok", "facts kept"];
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (cells: string[]) => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
+  console.log(line(head));
+  console.log(widths.map((w) => "─".repeat(w)).join("  "));
+  for (const r of rows) console.log(line(r));
+  console.log("");
 }
 
 async function readSelf(): Promise<string> {
