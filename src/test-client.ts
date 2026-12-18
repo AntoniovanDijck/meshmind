@@ -278,6 +278,51 @@ export const z = 1;
     qOut.includes("twenty sockets") && !qOut.includes("Paragraph 3 "),
     qOut.split("\n")[0],
   );
+  const srcDir = path.join(__dirname, "..", "src");
+  const fsRes = firstText(
+    await client.callTool({
+      name: "find_symbol",
+      arguments: { path: srcDir, name: "countTokens" },
+    }),
+  );
+  pass(
+    "find_symbol locates a declaration with callers",
+    fsRes.includes("crusher.ts::countTokens") && fsRes.includes("called from"),
+  );
+  const impRes = await client.callTool({
+    name: "impact",
+    arguments: { path: srcDir, target: "ranking.ts" },
+  });
+  const impStruct = impRes.structuredContent as { levels?: { files: { file: string }[] }[] };
+  pass(
+    "impact lists dependents by depth",
+    (impStruct?.levels?.[0]?.files ?? []).some((f) => f.file === "recency_engine.ts"),
+    firstText(impRes).split("\n").slice(0, 3).join(" / "),
+  );
+  const nbRes = firstText(
+    await client.callTool({
+      name: "get_neighbors",
+      arguments: { path: srcDir, target: "repomap.ts", direction: "out" },
+    }),
+  );
+  pass("get_neighbors walks outgoing edges", nbRes.includes("skeleton.ts"));
+  const dcRes = await client.callTool({ name: "detect_changes", arguments: { path: srcDir } });
+  pass(
+    "detect_changes runs read-only against HEAD",
+    !dcRes.isError || firstText(dcRes).includes("not in a git"),
+  );
+  const resList = await client.listResources();
+  const mapRes = resList.resources.find((r) => r.uri.startsWith("meshmind://repo-map/"));
+  const commRes = resList.resources.find((r) => r.uri.startsWith("meshmind://communities/"));
+  let resOk = false;
+  if (mapRes && commRes) {
+    const rm = await client.readResource({ uri: mapRes.uri });
+    const cm = await client.readResource({ uri: commRes.uri });
+    const rmText = String((rm.contents[0] as { text?: string }).text ?? "");
+    const cmText = String((cm.contents[0] as { text?: string }).text ?? "");
+    resOk = rmText.includes("{ … }") && Array.isArray(JSON.parse(cmText));
+  }
+  pass("graph resources list scanned repos and read back", resOk);
   pass(
     "scan_local_codebase returns structuredContent",
     typeof sc?.fileCount === "number" && sc.fileCount > 0 && Array.isArray(sc.godNodes),

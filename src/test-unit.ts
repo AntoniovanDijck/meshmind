@@ -23,6 +23,11 @@ const { skeleton, outline } = await import("./skeleton.js");
 const { nearDedupe, sampleJson, focusOnQuery } = await import("./textops.js");
 const { pagerank, buildRepoMap } = await import("./repomap.js");
 const { putCache, getCache } = await import("./store.js");
+const { detectCommunities, undirected, modularity } = await import("./community.js");
+const { mineHistory, changedFiles, hotspots } = await import("./history.js");
+const { findSymbol, impact, neighbors, resolveTarget, changeImpact } =
+  await import("./graphquery.js");
+const { execFileSync } = await import("node:child_process");
 const { detectTrends } = await import("./recency_engine.js");
 const { rrf, mmrOrder, bm25, percentileWithin, clusterBySimilarity, ranksDesc } =
   await import("./ranking.js");
@@ -582,6 +587,144 @@ async function main() {
     trends.length === 1 && trends[0].term === "Bun" && trends[0].recent === 3,
     JSON.stringify(trends),
   );
+
+  // --- communities ---
+  const twoCliques: [string, string, number][] = [];
+  for (const grp of [
+    ["a", "b", "c", "d"],
+    ["w", "x", "y", "z"],
+  ])
+    for (let i = 0; i < grp.length; i++)
+      for (let j = i + 1; j < grp.length; j++) twoCliques.push([grp[i], grp[j], 1]);
+  twoCliques.push(["d", "w", 1]); // one bridge
+  const cg = undirected(["a", "b", "c", "d", "w", "x", "y", "z", "lonely"], twoCliques);
+  const comm = detectCommunities(cg);
+  pass(
+    "detectCommunities splits two bridged cliques, isolates a lone node",
+    comm.get("a") === comm.get("d") &&
+      comm.get("w") === comm.get("z") &&
+      comm.get("a") !== comm.get("w") &&
+      comm.get("lonely") !== comm.get("a") &&
+      modularity(cg, comm) > 0.3,
+    JSON.stringify([...comm]),
+  );
+  pass(
+    "detectCommunities is deterministic",
+    JSON.stringify([...detectCommunities(cg)]) === JSON.stringify([...comm]),
+  );
+
+  // --- git history + graph queries on a throwaway repo ---
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "mm-git-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: repo,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    });
+  let gitOk = true;
+  try {
+    git("init", "-q");
+  } catch {
+    gitOk = false;
+  }
+  if (gitOk) {
+    await fs.writeFile(
+      path.join(repo, "util.ts"),
+      "export function helper(x: number): number {\n  return x + 1;\n}\n",
+    );
+    await fs.writeFile(
+      path.join(repo, "app.ts"),
+      'import { helper } from "./util.js";\nexport function run() {\n  return helper(1);\n}\n',
+    );
+    await fs.writeFile(path.join(repo, "cli.ts"), 'import { run } from "./app.js";\nrun();\n');
+    await fs.writeFile(path.join(repo, "config.ts"), "export const LIMIT = 1;\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+    for (let i = 2; i <= 4; i++) {
+      await fs.writeFile(path.join(repo, "config.ts"), `export const LIMIT = ${i};\n`);
+      await fs.writeFile(
+        path.join(repo, "util.ts"),
+        `export function helper(x: number): number {\n  return x + ${i};\n}\n`,
+      );
+      git("commit", "-q", "-am", `bump ${i}`);
+    }
+    const hist = await mineHistory(repo);
+    const pair = hist?.coChange.find((c) => [c.a, c.b].sort().join() === "config.ts,util.ts");
+    pass(
+      "mineHistory finds co-change coupling",
+      (pair?.together ?? 0) >= 3,
+      JSON.stringify(hist?.coChange),
+    );
+    pass(
+      "hotspots rank the most-changed file first",
+      hist !== null &&
+        hotspots(
+          hist,
+          new Map([
+            ["util.ts", 3],
+            ["config.ts", 1],
+            ["app.ts", 4],
+          ]),
+        )[0].file === "util.ts",
+    );
+
+    const gmap = await scanCodebase(repo);
+    pass(
+      "scan marks import-less co-change as hidden coupling",
+      gmap.analysis.coChange?.some((c) => c.hidden && [c.a, c.b].includes("config.ts")) === true,
+    );
+    const callEdge = gmap.edges.find((e) => e.relation === "calls" && e.source === "app.ts");
+    pass(
+      "TS calls resolve through imports",
+      callEdge?.target === "util.ts::helper",
+      JSON.stringify(callEdge),
+    );
+    const fs1 = await findSymbol(gmap, "helper");
+    pass(
+      "findSymbol returns signature and callers",
+      fs1[0]?.callers.includes("app.ts") && /helper\(x: number\)/.test(fs1[0]?.signature ?? ""),
+    );
+    const imp = impact(gmap, resolveTarget(gmap, "helper"), 3);
+    pass(
+      "impact walks callers transitively by depth",
+      imp.levels[0]?.files.some((f) => f.file === "app.ts") &&
+        imp.levels[1]?.files.some((f) => f.file === "cli.ts") &&
+        imp.coChanged.some((c) => c.file === "config.ts"),
+      JSON.stringify(imp),
+    );
+    const nb = neighbors(gmap, resolveTarget(gmap, "app.ts"), { direction: "out" });
+    pass(
+      "neighbors out from a file",
+      nb.some((s) => s.to === "util.ts") && nb.every((s) => s.direction === "out"),
+    );
+    const rescan = await scanCodebase(repo);
+    pass("second scan reuses the persistent index", (rescan.indexHits ?? 0) === rescan.fileCount);
+
+    await fs.writeFile(
+      path.join(repo, "util.ts"),
+      "export function helper(x: number): number {\n  return x * 2;\n}\n",
+    );
+    const ch = await changedFiles(repo);
+    const ci = await changeImpact(await scanCodebase(repo), ch ?? []);
+    pass(
+      "detect changes maps a diff to the touched function and its dependents",
+      ci.changed.some((c) => c.file === "util.ts" && c.symbols.includes("helper")) &&
+        ci.impact.levels[0]?.files.some((f) => f.file === "app.ts"),
+      JSON.stringify(ci.changed),
+    );
+    pass(
+      "changedFiles rejects option-looking refs",
+      (await changedFiles(repo, "--output=/tmp/x")) === null,
+    );
+  } else {
+    console.log("⏭️  git not available — history tests skipped");
+  }
+  await fs.rm(repo, { recursive: true, force: true });
 
   // --- guard: filesystem arguments ---
   const gdir = await fs.mkdtemp(path.join(os.tmpdir(), "mm-guard-"));

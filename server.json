@@ -1,6 +1,6 @@
 {
   "name": "meshmind",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "One MCP server merging codebase mapping (real AST for TS/JS/Python/Go/Rust + call graph), last-30-days research across 12 keyless sources with cross-source fusion, and reversible token compression with exact BPE counts.",
   "author": "Antonio van Dijck",
   "license": "MIT",
