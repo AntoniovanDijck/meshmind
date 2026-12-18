@@ -63,10 +63,14 @@ compiler API              Lobsters · Bluesky            skeleton · focus (quer
 Python/Go/Rust via        Dev.to · Mastodon             json-sample · summarize
 ast-grep/tree-sitter      YouTube (via Piped)
 
-Community clustering      BM25 + rank fusion (RRF)      LRU-bounded reversible
-Cycle/hub detection       MMR diversity, themes         cache — get originals
+Communities (modularity)  BM25 + rank fusion (RRF)      LRU-bounded reversible
+Cycles, hubs, hotspots    MMR diversity, themes         cache — get originals
+Git co-change coupling
 Mermaid/JSON export       Entities + trending terms     back anytime via ref
 repo_map: PageRank        Local TTL cache               fact-retention benchmark
+find · neighbors · impact
+detect_changes (git diff)
+Incremental on-disk index
 ```
 
 The killer combo: pipe research output **straight through the compressor** — agent reads the signal, not the token bill.
@@ -122,6 +126,7 @@ All optional, set as environment variables in your MCP client config:
 | `MESHMIND_CACHE_MAX` | `500` | Max stored originals (least recently used are evicted). |
 | `MESHMIND_MAX_INPUT_BYTES` | `5242880` (5 MB) | Largest `text` or file accepted by the compression tools. |
 | `MESHMIND_RESEARCH_TTL` | `3600` | Seconds a research result is served from the local cache. `0` turns the cache off. |
+| `MESHMIND_INDEX` | _(on)_ | `0` disables the incremental codebase index (every scan parses every file). |
 
 ```json
 {
@@ -141,13 +146,16 @@ All optional, set as environment variables in your MCP client config:
 
 ### `scan_local_codebase`
 
-`{ path, raw?, maxFiles? }` — dependency graph with real AST extraction.
+`{ path, raw?, maxFiles?, history? }` — dependency graph with real AST extraction.
 
 - **TS/JS/TSX/JSX** — TypeScript compiler API (true AST, not regex)
 - **Python, Go, Rust** — ast-grep / tree-sitter grammars
 - **Everything else** — regex fallback
 - Edges carry `EXTRACTED / INFERRED / AMBIGUOUS` confidence labels
-- Community clustering (label propagation), hub/god node detection, import cycle detection, orphan detection
+- TS/JS calls are resolved **through the file's imports** (named, default, namespace and `await import()`), so `foo()` links to the module it really comes from and `str.match()` links to nothing
+- **Communities** by modularity: Louvain local moves plus Leiden's connected-community refinement, deterministic (`src/community.ts`); hub/god node detection, import cycle detection, orphan detection
+- **Git history** (`history: true`, default): **co-change coupling** — file pairs that change in the same commits, flagged when no import or call connects them — and **hotspots** (commits × lines)
+- **Incremental index**: per-file extractions are kept under `MESHMIND_HOME`; a rescan only parses files whose size or mtime changed (`MESHMIND_INDEX=0` turns it off)
 - Skips `node_modules`, build dirs, dotdirs, secrets-pattern files
 - Default: compact summary with `ast=N` coverage; `raw: true` returns full JSON
 
@@ -194,6 +202,23 @@ graph LR
   n3 --> n1
   n3 --> n2
 ```
+
+---
+
+### Graph navigation: `find_symbol`, `get_neighbors`, `impact`, `detect_changes`
+
+The graph as a workspace instead of a dump — the tool set LocAgent (ACL 2025) showed agents localize code best with:
+
+| Tool | Args | Returns |
+|---|---|---|
+| `find_symbol` | `{ path, name, limit? }` | declarations matching the name, with file:line, signature and callers |
+| `get_neighbors` | `{ path, target, direction?, hops?, relations? }` | typed BFS from a file, `file::symbol` or name, with edge confidence |
+| `impact` | `{ path, target, depth? }` | everything that depends on it, grouped by depth, plus files that co-change with it in git |
+| `detect_changes` | `{ path, base?, depth? }` | `git diff` (default: uncommitted work) → touched functions → their impact |
+
+All four are read-only; `detect_changes` runs `git diff` / `git ls-files` with a fixed argument list.
+
+**Resources.** Scanned repos are also readable without a tool call: `meshmind://repo-map/{root}` (1,000-token map) and `meshmind://communities/{root}` (JSON), with the root URL-encoded.
 
 ---
 
@@ -469,12 +494,15 @@ src/
   textops.ts          # near-dedup (MinHash), json-sample, query focus
   ranking.ts          # BM25, Reciprocal Rank Fusion, MMR, clustering
   repomap.ts          # PageRank repo map within a token budget     ← aider
+  community.ts        # modularity communities (Louvain + Leiden refinement)
+  history.ts          # git co-change coupling, hotspots, diff ranges
+  graphquery.ts       # find / neighbors / impact / change impact   ← LocAgent
   store.ts            # persistent reversible store + lifetime stats
   guard.ts            # path allowlist, secret-file filter, input size caps
   mapper.ts           # collect → extract → graph → cluster/analyze ← graphify
   astgrep.ts          # multi-language AST (Python/Go/Rust)         ← graphify
   recency_engine.ts   # parallel keyless source fetchers + fusion   ← last30days
-  server.ts           # MCP server: registers the 8 tools
+  server.ts           # MCP server: 12 tools + 2 resource templates
   benchmark.ts        # reproducible compression benchmarks
   test-unit.ts        # deterministic offline unit tests
   test-client.ts      # MCP integration tests over stdio

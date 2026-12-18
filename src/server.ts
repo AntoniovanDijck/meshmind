@@ -15,7 +15,7 @@
  * (`compress: true`) so the LLM never reads uncompressed payloads.
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { createRequire } from "node:module";
@@ -34,6 +34,9 @@ import {
 } from "./crusher.js";
 import { scanCodebase, renderMapSummary, exportMermaid, exportGraphJson } from "./mapper.js";
 import { buildRepoMap } from "./repomap.js";
+import { changeImpact, findSymbol, impact, neighbors, resolveTarget } from "./graphquery.js";
+import { changedFiles } from "./history.js";
+import type { CodebaseMap } from "./mapper.js";
 import {
   research,
   researchToText,
@@ -165,6 +168,10 @@ server.registerTool(
         .max(20_000)
         .optional()
         .describe("Max files to scan (default 2000, max 20000)."),
+      history: z
+        .boolean()
+        .optional()
+        .describe("Mine git history for co-change coupling and hotspots (default true)."),
     },
     outputSchema: {
       root: z.string(),
@@ -177,12 +184,29 @@ server.registerTool(
       godNodes: z.array(z.object({ id: z.string(), degree: z.number() })),
       cycles: z.array(z.array(z.string())),
       orphans: z.array(z.string()),
+      hotspots: z
+        .array(
+          z.object({ file: z.string(), commits: z.number(), lines: z.number(), score: z.number() }),
+        )
+        .optional(),
+      coChange: z
+        .array(
+          z.object({
+            a: z.string(),
+            b: z.string(),
+            together: z.number(),
+            strength: z.number(),
+            hidden: z.boolean(),
+          }),
+        )
+        .optional(),
+      indexHits: z.number().optional(),
     },
     annotations: READ_LOCAL,
   },
-  guarded(async ({ path: dir, raw, maxFiles }) => {
+  guarded(async ({ path: dir, raw, maxFiles, history }) => {
     const root = await resolveDir(dir);
-    const map = await scanCodebase(root, maxFiles ? { maxFiles } : {});
+    const map = await scanCodebase(root, { ...(maxFiles ? { maxFiles } : {}), history });
     return structured(raw ? JSON.stringify(map, null, 2) : renderMapSummary(map), {
       root: map.root,
       fileCount: map.fileCount,
@@ -194,6 +218,9 @@ server.registerTool(
       godNodes: map.analysis.godNodes,
       cycles: map.analysis.cycles,
       orphans: map.analysis.orphans,
+      ...(map.analysis.hotspots ? { hotspots: map.analysis.hotspots } : {}),
+      ...(map.analysis.coChange ? { coChange: map.analysis.coChange } : {}),
+      ...(map.indexHits ? { indexHits: map.indexHits } : {}),
     });
   }),
 );
@@ -256,8 +283,7 @@ server.registerTool(
     annotations: READ_LOCAL,
   },
   guarded(async ({ path: dir, targetTokens, focus, maxFiles }) => {
-    const root = await resolveDir(dir);
-    const map = await scanCodebase(root, maxFiles ? { maxFiles } : {});
+    const map = await scanRoot(dir, maxFiles);
     const budget = targetTokens ?? 1000;
     const rm = await buildRepoMap(map, { targetTokens: budget, focus, countTokens });
     const header =
@@ -274,6 +300,254 @@ server.registerTool(
         .map((f) => ({ file: f.file, rank: Math.round(f.rank * 1e4) / 1e4 })),
     });
   }),
+);
+
+/* ---- graph workspace: scan memo + navigation tools ----------------------- */
+/**
+ * Navigation tools are called in quick succession on the same repo; a short
+ * memo keeps them from rescanning (the on-disk index already skips unchanged
+ * files, this also skips the walk and the git log).
+ */
+const MEMO_MS = 15_000;
+const scanMemo = new Map<string, { at: number; map: CodebaseMap }>();
+const scannedRoots = new Set<string>();
+
+async function scanRoot(dir: string, maxFiles?: number): Promise<CodebaseMap> {
+  const root = await resolveDir(dir);
+  const key = `${root}|${maxFiles ?? ""}`;
+  const hit = scanMemo.get(key);
+  if (hit && Date.now() - hit.at < MEMO_MS) return hit.map;
+  const map = await scanCodebase(root, maxFiles ? { maxFiles } : {});
+  scanMemo.set(key, { at: Date.now(), map });
+  scannedRoots.add(map.root);
+  return map;
+}
+
+const RELATION_ENUM = ["imports", "calls", "declares"] as const;
+
+server.registerTool(
+  "find_symbol",
+  {
+    title: "Find a symbol",
+    description:
+      "Find declarations by name (exact match first, then substring) with " +
+      "file, line, signature, the files that call it and what its file calls. " +
+      "The quickest way from a name in an error or issue to the code.",
+    inputSchema: {
+      path: z.string().min(1).describe("Repository directory."),
+      name: z.string().trim().min(1).max(200).describe("Symbol name or part of it."),
+      limit: z.number().int().positive().max(100).optional().describe("Max hits (default 20)."),
+    },
+    annotations: READ_LOCAL,
+  },
+  guarded(async ({ path: dir, name, limit }) => {
+    const map = await scanRoot(dir);
+    const hits = await findSymbol(map, name, limit ?? 20);
+    if (!hits.length) return textContent(`No symbol matching "${name}" in ${map.root}.`);
+    const lines = hits.map((h) =>
+      [
+        `## ${h.id}${h.line ? `:${h.line}` : ""}`,
+        h.signature ? h.signature.trim() : "",
+        h.callers.length
+          ? `called from: ${h.callers.join(", ")}`
+          : "called from: (no project callers found)",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+    return textContent(lines.join("\n\n"));
+  }),
+);
+
+server.registerTool(
+  "get_neighbors",
+  {
+    title: "Traverse the code graph",
+    description:
+      "Breadth-first walk from a file, `file::symbol` or bare symbol name: " +
+      "what it imports/calls (direction 'out'), what imports/calls it ('in'), " +
+      "or both, up to 4 hops. Each edge carries its EXTRACTED/INFERRED/" +
+      "AMBIGUOUS confidence.",
+    inputSchema: {
+      path: z.string().min(1).describe("Repository directory."),
+      target: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .describe("File path, file::symbol, or symbol name."),
+      direction: z.enum(["out", "in", "both"]).optional().describe("Default both."),
+      hops: z.number().int().min(1).max(4).optional().describe("Default 1."),
+      relations: z.array(z.enum(RELATION_ENUM)).optional().describe("Default imports + calls."),
+    },
+    annotations: READ_LOCAL,
+  },
+  guarded(async ({ path: dir, target, direction, hops, relations }) => {
+    const map = await scanRoot(dir);
+    const start = resolveTarget(map, target);
+    if (!start.length) return errorContent(`"${target}" is not a file or symbol in ${map.root}.`);
+    const steps = neighbors(map, start, { direction, hops, relations });
+    const lines = [`# Neighbors of ${start.join(", ")} (${direction ?? "both"}, ${hops ?? 1} hop)`];
+    for (let d = 1; d <= (hops ?? 1); d++) {
+      const at = steps.filter((s) => s.depth === d);
+      if (!at.length) continue;
+      lines.push(`## depth ${d}`);
+      for (const s of at.slice(0, 200)) {
+        const arrow = s.direction === "out" ? "→" : "←";
+        lines.push(`- ${s.from} ${arrow}${s.relation} ${s.to} [${s.confidence}]`);
+      }
+    }
+    if (lines.length === 1) lines.push("(no edges)");
+    return textContent(lines.join("\n"));
+  }),
+);
+
+function renderImpact(r: ReturnType<typeof impact>): string[] {
+  const lines: string[] = [];
+  if (!r.levels.length) lines.push("No project files depend on it.");
+  for (const l of r.levels) {
+    lines.push(`## depth ${l.depth} (${l.files.length} file${l.files.length === 1 ? "" : "s"})`);
+    for (const f of l.files.slice(0, 100)) lines.push(`- ${f.file} via ${f.via} [${f.confidence}]`);
+  }
+  if (r.coChanged.length) {
+    lines.push(`## changes together in git history (not a dependency)`);
+    for (const c of r.coChanged.slice(0, 20))
+      lines.push(`- ${c.file} (${c.together} commits, ${Math.round(c.strength * 100)}%)`);
+  }
+  return lines;
+}
+
+server.registerTool(
+  "impact",
+  {
+    title: "Blast radius of a change",
+    description:
+      "Everything that depends on a file or symbol, transitively, grouped by " +
+      "depth (1 = direct importers/callers), plus files that change together " +
+      "with it in git history. Use before changing a signature or deleting code.",
+    inputSchema: {
+      path: z.string().min(1).describe("Repository directory."),
+      target: z
+        .string()
+        .trim()
+        .min(1)
+        .max(500)
+        .describe("File path, file::symbol, or symbol name."),
+      depth: z.number().int().min(1).max(5).optional().describe("Default 3."),
+    },
+    outputSchema: {
+      targets: z.array(z.string()),
+      levels: z.array(
+        z.object({
+          depth: z.number(),
+          files: z.array(z.object({ file: z.string(), via: z.string(), confidence: z.string() })),
+        }),
+      ),
+      coChanged: z.array(
+        z.object({ file: z.string(), together: z.number(), strength: z.number() }),
+      ),
+    },
+    annotations: READ_LOCAL,
+  },
+  guarded(async ({ path: dir, target, depth }) => {
+    const map = await scanRoot(dir);
+    const targets = resolveTarget(map, target);
+    if (!targets.length) return errorContent(`"${target}" is not a file or symbol in ${map.root}.`);
+    const r = impact(map, targets, depth ?? 3);
+    const text = [`# Impact of ${targets.join(", ")}`, ...renderImpact(r)].join("\n");
+    return structured(text, { targets, levels: r.levels, coChanged: r.coChanged });
+  }),
+);
+
+server.registerTool(
+  "detect_changes",
+  {
+    title: "What a diff touches",
+    description:
+      "Read `git diff` against `base` (default HEAD, i.e. uncommitted work; " +
+      "use a branch like 'main' for a PR), map the changed lines to the " +
+      "functions/classes they fall in, and list what depends on those. " +
+      "Read-only: runs git diff / ls-files, never modifies the repo.",
+    inputSchema: {
+      path: z.string().min(1).describe("Repository directory (inside a git repo)."),
+      base: z
+        .string()
+        .regex(/^[\w./~^@{}-]{1,100}$/, "base must be a git ref")
+        .refine((b) => !b.startsWith("-"), "base must be a git ref")
+        .optional()
+        .describe("Ref to diff against (default HEAD)."),
+      depth: z.number().int().min(1).max(5).optional().describe("Impact depth (default 2)."),
+    },
+    annotations: READ_LOCAL,
+  },
+  guarded(async ({ path: dir, base, depth }) => {
+    const map = await scanRoot(dir);
+    const changes = await changedFiles(map.root, base ?? "HEAD");
+    if (changes === null)
+      return errorContent(`${map.root} is not in a git repository (or git is unavailable).`);
+    if (!changes.length) return textContent(`No changes against ${base ?? "HEAD"}.`);
+    const r = await changeImpact(map, changes, depth ?? 2);
+    const lines = [`# Changes against ${base ?? "HEAD"}`];
+    for (const c of r.changed) {
+      lines.push(
+        `- ${c.file} [${c.status}]${c.symbols.length ? ` :: ${c.symbols.join(", ")}` : ""}`,
+      );
+    }
+    lines.push("", "# Impact", ...renderImpact(r.impact));
+    return textContent(lines.join("\n"));
+  }),
+);
+
+/* ---- resources: the graph, readable without a tool call ------------------ */
+const rootFromUri = (v: string | string[]) => decodeURIComponent(Array.isArray(v) ? v[0] : v);
+const listScanned = (kind: string, label: string) => async () => ({
+  resources: [...scannedRoots].sort().map((r) => ({
+    uri: `meshmind://${kind}/${encodeURIComponent(r)}`,
+    name: `${label}: ${path.basename(r)}`,
+  })),
+});
+
+server.registerResource(
+  "repo-map",
+  new ResourceTemplate("meshmind://repo-map/{root}", { list: listScanned("repo-map", "Repo map") }),
+  {
+    title: "Repo map",
+    description: "Ranked 1,000-token repo map of a scanned repository (root is URL-encoded).",
+    mimeType: "text/plain",
+  },
+  async (uri, { root }) => {
+    const map = await scanRoot(rootFromUri(root));
+    const rm = await buildRepoMap(map, { targetTokens: 1000, countTokens });
+    return { contents: [{ uri: uri.href, mimeType: "text/plain", text: rm.text }] };
+  },
+);
+
+server.registerResource(
+  "communities",
+  new ResourceTemplate("meshmind://communities/{root}", {
+    list: listScanned("communities", "Communities"),
+  }),
+  {
+    title: "Code communities",
+    description: "Files grouped into modularity communities, largest first (JSON).",
+    mimeType: "application/json",
+  },
+  async (uri, { root }) => {
+    const map = await scanRoot(rootFromUri(root));
+    const groups = new Map<number, string[]>();
+    for (const n of map.nodes) {
+      if (n.kind !== "file" || n.community === undefined) continue;
+      groups.set(n.community, [...(groups.get(n.community) ?? []), n.id]);
+    }
+    const data = [...groups.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([id, files]) => ({ id, size: files.length, files: files.sort() }));
+    return {
+      contents: [
+        { uri: uri.href, mimeType: "application/json", text: JSON.stringify(data, null, 2) },
+      ],
+    };
+  },
 );
 
 /* ---- Tool 3: research_last_30_days -------------------------------------- */

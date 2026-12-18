@@ -8,6 +8,39 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 _Nothing yet._
 
+## [1.5.0] - 2026-12-18
+
+The code graph becomes a workspace: navigation tools, git history, real
+communities and an incremental index.
+
+### Added
+
+- **`find_symbol`, `get_neighbors`, `impact`, `detect_changes` tools**
+  (`src/graphquery.ts`), the search/traverse/retrieve tool set LocAgent showed
+  agents localize code with. `impact` groups dependents by depth and adds
+  files that co-change in git; `detect_changes` maps `git diff` line ranges to
+  the functions they touch, then takes their impact.
+- **Git history in `scan_local_codebase`** (`src/history.ts`): co-change
+  coupling over the last 500 non-merge commits (bulk commits of > 30 files
+  ignored), flagged as hidden when no import or call links the pair, and
+  hotspots (commits × lines). `history: false` skips it.
+- **Incremental index**: per-file extractions persist under
+  `MESHMIND_HOME/cache/graphs`; rescans parse only files whose size or mtime
+  changed. `MESHMIND_INDEX=0` disables it.
+- **MCP resources** `meshmind://repo-map/{root}` and
+  `meshmind://communities/{root}` for repos scanned in the session.
+
+### Changed
+
+- **Communities** come from modularity optimisation (Louvain local moves with
+  Leiden's connected-community refinement, deterministic) instead of
+  connected components, which put every file of a connected repo in one
+  community.
+- **TS/JS call edges resolve through imports.** A call links to the module
+  its name was imported from (named, default, namespace, `await import()`);
+  method calls on other objects (`str.match()`) no longer create edges to an
+  unrelated `match` symbol elsewhere in the project.
+
 ## [1.4.0] - 2026-12-18
 
 Everything fits a budget, and the benchmark now measures whether the facts

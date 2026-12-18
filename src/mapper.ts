@@ -2,10 +2,12 @@
  * mapper.ts — Local codebase mapping (expanded).
  *
  * Conceptualized from `graphify`: collect → extract → build_graph → cluster →
- * analyze → report → export. Still dependency-free (regex, not tree-sitter), but
- * now produces a real graph: symbol nodes + edges with confidence labels, a
- * second-pass call graph, community clustering, structural analysis (god nodes,
- * cycles, orphans), and exports (graph.json + Mermaid).
+ * analyze → report → export. TS/JS via the TypeScript compiler API, Python/Go/
+ * Rust via ast-grep, regex elsewhere. Produces symbol nodes + edges with
+ * confidence labels, an import-resolved call graph, modularity communities
+ * (community.ts), structural analysis (god nodes, cycles, orphans), git
+ * co-change and hotspots (history.ts), an incremental on-disk index, and
+ * exports (graph.json + Mermaid).
  */
 
 import { promises as fs } from "node:fs";
@@ -13,6 +15,9 @@ import path from "node:path";
 import ts from "typescript";
 import { extractAstGrep, supports as astGrepSupports } from "./astgrep.js";
 import { isSensitive } from "./guard.js";
+import { detectCommunities, undirected } from "./community.js";
+import { hotspots, mineHistory, type CoChange, type Hotspot } from "./history.js";
+import { getCache, putCache } from "./store.js";
 
 const CODE_EXTENSIONS = new Set([
   ".ts",
@@ -91,6 +96,10 @@ export interface Analysis {
   cycles: string[][]; // import cycles (file level)
   communityCount: number;
   surprises: string[]; // human-readable observations
+  /** From git history (absent outside a git repo or with history: false). */
+  coChange?: (CoChange & { hidden: boolean })[];
+  hotspots?: Hotspot[];
+  commitsScanned?: number;
 }
 
 export interface CodebaseMap {
@@ -105,14 +114,21 @@ export interface CodebaseMap {
   nodes: GraphNode[];
   edges: GraphEdge[];
   analysis: Analysis;
+  /** Files whose extraction came from the persistent index (unchanged since last scan). */
+  indexHits?: number;
 }
 
 export interface ScanOptions {
   maxFiles?: number;
   maxFileBytes?: number;
+  /** Mine git history for co-change coupling and hotspots (default true). */
+  history?: boolean;
 }
 
-async function collectFiles(root: string, opts: Required<ScanOptions>): Promise<string[]> {
+async function collectFiles(
+  root: string,
+  opts: { maxFiles: number; maxFileBytes: number },
+): Promise<string[]> {
   const found: string[] = [];
   async function walk(dir: string): Promise<void> {
     if (found.length >= opts.maxFiles) return;
@@ -176,6 +192,13 @@ interface Extraction {
   imports: string[];
   symbols: string[];
   calls: string[];
+  /**
+   * TS/JS only: local names bound by imports (`import { a as b }`, default,
+   * namespace, and `const { a } = await import("./x.js")`), so a call can be
+   * resolved to the module it really comes from. `ns` marks namespace
+   * bindings, whose calls are recorded as `ns.member`.
+   */
+  bindings?: { local: string; imported: string; spec: string; ns?: boolean }[];
 }
 
 /** Accurate AST extraction for TS/JS via the TypeScript compiler API. */
@@ -186,8 +209,51 @@ function extractTsAst(content: string, ext: string): Extraction {
   const imports = new Set<string>();
   const symbols = new Set<string>();
   const calls = new Set<string>();
+  const bindings: NonNullable<Extraction["bindings"]> = [];
+
+  const bindDestructured = (pattern: ts.BindingName, spec: string) => {
+    if (!ts.isObjectBindingPattern(pattern)) return;
+    for (const el of pattern.elements) {
+      if (!ts.isIdentifier(el.name)) continue;
+      const imported =
+        el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+      bindings.push({ local: el.name.text, imported, spec });
+    }
+  };
+  const dynamicImportSpec = (e: ts.Expression | undefined): string | null => {
+    let x = e;
+    if (x && ts.isAwaitExpression(x)) x = x.expression;
+    if (
+      x &&
+      ts.isCallExpression(x) &&
+      x.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      x.arguments[0] &&
+      ts.isStringLiteralLike(x.arguments[0])
+    )
+      return x.arguments[0].text;
+    return null;
+  };
 
   const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const spec = node.moduleSpecifier.text;
+      const clause = node.importClause;
+      if (clause?.name) bindings.push({ local: clause.name.text, imported: "default", spec });
+      const nb = clause?.namedBindings;
+      if (nb && ts.isNamespaceImport(nb))
+        bindings.push({ local: nb.name.text, imported: "*", spec, ns: true });
+      if (nb && ts.isNamedImports(nb))
+        for (const el of nb.elements)
+          bindings.push({ local: el.name.text, imported: (el.propertyName ?? el.name).text, spec });
+    }
+    if (ts.isVariableDeclaration(node)) {
+      const spec = dynamicImportSpec(node.initializer);
+      if (spec) {
+        if (ts.isIdentifier(node.name))
+          bindings.push({ local: node.name.text, imported: "*", spec, ns: true });
+        else bindDestructured(node.name, spec);
+      }
+    }
     // imports
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       imports.add(node.moduleSpecifier.text);
@@ -230,18 +296,19 @@ function extractTsAst(content: string, ext: string): Extraction {
       }
     }
 
-    // real call expressions → callee name (foo() or obj.foo())
+    // real call expressions → callee name: foo(), and ns.foo() as "ns.foo"
     if (ts.isCallExpression(node)) {
       const e = node.expression;
       if (ts.isIdentifier(e)) calls.add(e.text);
-      else if (ts.isPropertyAccessExpression(e)) calls.add(e.name.text);
+      else if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression))
+        calls.add(`${e.expression.text}.${e.name.text}`);
     }
 
     ts.forEachChild(node, visit);
   };
   visit(sf);
 
-  return { imports: [...imports], symbols: [...symbols], calls: [...calls] };
+  return { imports: [...imports], symbols: [...symbols], calls: [...calls], bindings };
 }
 
 /** Regex extraction for non-TS/JS languages (broad, lower precision). */
@@ -261,6 +328,7 @@ function extractRegex(content: string): Extraction {
 interface RawFile extends FileNode {
   calls: string[];
   ast: boolean;
+  bindings?: Extraction["bindings"];
 }
 
 async function extractFile(full: string, root: string, maxBytes: number): Promise<RawFile | null> {
@@ -303,6 +371,7 @@ async function extractFile(full: string, root: string, maxBytes: number): Promis
     symbols: ex.symbols,
     calls: ex.calls,
     ast,
+    ...(ex.bindings ? { bindings: ex.bindings } : {}),
   };
 }
 
@@ -330,43 +399,16 @@ function resolveLocalImport(fromFile: string, spec: string, index: Set<string>):
   return candidates.find((c) => index.has(c)) ?? null;
 }
 
-/* ---- clustering: label propagation over the file import graph ----------- */
-function clusterFiles(files: string[], deps: Record<string, string[]>): Map<string, number> {
-  // Build undirected adjacency.
-  const adj = new Map<string, Set<string>>();
-  for (const f of files) adj.set(f, new Set());
-  for (const [src, targets] of Object.entries(deps)) {
-    for (const t of targets) {
-      adj.get(src)?.add(t);
-      adj.get(t)?.add(src);
+/* ---- clustering: modularity communities (community.ts) ------------------ */
+function clusterFiles(files: string[], edges: GraphEdge[]): Map<string, number> {
+  const weighted: [string, string, number][] = [];
+  for (const e of edges) {
+    if (e.relation === "imports") weighted.push([e.source, e.target, 1]);
+    else if (e.relation === "calls") {
+      weighted.push([e.source, e.target.split("::")[0], e.confidence === "AMBIGUOUS" ? 0.1 : 0.5]);
     }
   }
-  // Initialize each node to its own community, then propagate the min label of
-  // its neighborhood until stable (connected components, deterministic).
-  const label = new Map<string, number>();
-  files.forEach((f, i) => label.set(f, i));
-  let changed = true;
-  let guard = 0;
-  while (changed && guard++ < files.length + 5) {
-    changed = false;
-    for (const f of files) {
-      let min = label.get(f)!;
-      for (const n of adj.get(f) ?? []) min = Math.min(min, label.get(n)!);
-      if (min !== label.get(f)) {
-        label.set(f, min);
-        changed = true;
-      }
-    }
-  }
-  // Compact labels to 0..k.
-  const remap = new Map<number, number>();
-  let next = 0;
-  for (const f of files) {
-    const l = label.get(f)!;
-    if (!remap.has(l)) remap.set(l, next++);
-    label.set(f, remap.get(l)!);
-  }
-  return label;
+  return detectCommunities(undirected(files, weighted));
 }
 
 /* ---- analysis: god nodes, cycles, orphans ------------------------------- */
@@ -449,22 +491,54 @@ function analyze(
 }
 
 /* ---- main scan ---------------------------------------------------------- */
+/** Bump when RawFile's shape or extraction changes, to invalidate old indexes. */
+const INDEX_VERSION = "v2";
+
+interface IndexCache {
+  files: Record<string, { mtimeMs: number; size: number; file: RawFile }>;
+}
+
 export async function scanCodebase(
   rootInput: string,
   options: ScanOptions = {},
 ): Promise<CodebaseMap> {
-  const opts: Required<ScanOptions> = {
+  const opts = {
     maxFiles: options.maxFiles ?? 2000,
     maxFileBytes: options.maxFileBytes ?? 1_000_000,
   };
   const root = path.resolve(rootInput);
   const filePaths = await collectFiles(root, opts);
 
+  // Persistent incremental index: a file whose size and mtime are unchanged
+  // since the last scan reuses its stored extraction instead of being parsed.
+  const useIndex = process.env.MESHMIND_INDEX !== "0";
+  const prev = useIndex ? getCache<IndexCache>("graphs", `${INDEX_VERSION}:${root}`) : null;
+  const nextIndex: IndexCache = { files: {} };
+  let indexHits = 0;
+
   const raw: RawFile[] = [];
   for (const fp of filePaths) {
-    const node = await extractFile(fp, root, opts.maxFileBytes);
-    if (node) raw.push(node);
+    let st;
+    try {
+      st = await fs.stat(fp);
+    } catch {
+      continue;
+    }
+    const rel = path.relative(root, fp);
+    const hit = prev?.files[rel];
+    let node: RawFile | null;
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      node = hit.file;
+      indexHits++;
+    } else {
+      node = await extractFile(fp, root, opts.maxFileBytes);
+    }
+    if (node) {
+      raw.push(node);
+      nextIndex.files[rel] = { mtimeMs: st.mtimeMs, size: st.size, file: node };
+    }
   }
+  if (useIndex) putCache("graphs", `${INDEX_VERSION}:${root}`, nextIndex);
 
   const toPosix = (p: string) => p.split(path.sep).join("/");
   const index = new Set(raw.map((n) => toPosix(n.path)));
@@ -511,9 +585,31 @@ export async function scanCodebase(
   for (const n of raw)
     for (const s of n.symbols) symbolCounts.set(s, (symbolCounts.get(s) ?? 0) + 1);
 
+  const declared = new Map<string, Set<string>>();
+  for (const n of raw) declared.set(toPosix(n.path), new Set(n.symbols));
+
   for (const n of raw) {
     const pp = toPosix(n.path);
     const own = new Set(n.symbols);
+    if (n.bindings) {
+      // TS/JS: resolve through the file's imports. A call to a name that no
+      // local import binds is a builtin, a method or a local, not an edge.
+      const byLocal = new Map(n.bindings.map((b) => [b.local, b]));
+      const seen = new Set<string>();
+      for (const called of n.calls) {
+        const dot = called.indexOf(".");
+        const b = byLocal.get(dot === -1 ? called : called.slice(0, dot));
+        if (!b || (dot !== -1) !== Boolean(b.ns)) continue;
+        const name = dot === -1 ? b.imported : called.slice(dot + 1);
+        const file = resolveLocalImport(pp, b.spec, index);
+        if (!file || !declared.get(file)?.has(name)) continue;
+        const target = `${file}::${name}`;
+        if (seen.has(target)) continue;
+        seen.add(target);
+        edges.push({ source: pp, target, relation: "calls", confidence: "EXTRACTED" });
+      }
+      continue;
+    }
     for (const called of n.calls) {
       if (own.has(called)) continue; // local call, no cross-file edge
       if (called.length < 3) continue; // too generic
@@ -531,12 +627,37 @@ export async function scanCodebase(
 
   const files: FileNode[] = raw.map(({ calls, ast, ...f }) => f);
   const astCount = raw.filter((r) => r.ast).length;
-  const communities = clusterFiles([...index], dependencies);
+  const communities = clusterFiles([...index], edges);
   for (const node of nodes) {
     const c = communities.get(node.file);
     if (c !== undefined) node.community = c;
   }
   const analysisResult = analyze(files, dependencies, communities);
+
+  if (options.history !== false) {
+    const hist = await mineHistory(root, index);
+    if (hist) {
+      const linked = new Set<string>();
+      for (const e of edges) {
+        if (e.relation === "declares") continue;
+        const t = e.target.split("::")[0];
+        linked.add(`${e.source}\u0000${t}`);
+        linked.add(`${t}\u0000${e.source}`);
+      }
+      analysisResult.commitsScanned = hist.commitsScanned;
+      analysisResult.coChange = hist.coChange.map((c) => ({
+        ...c,
+        hidden: !linked.has(`${c.a}\u0000${c.b}`),
+      }));
+      const lineMap = new Map(raw.map((r) => [toPosix(r.path), r.lines]));
+      analysisResult.hotspots = hotspots(hist, lineMap);
+      const hidden = analysisResult.coChange.filter((c) => c.hidden).length;
+      if (hidden)
+        analysisResult.surprises.push(
+          `${hidden} file pair(s) change together in git history without any import/call between them.`,
+        );
+    }
+  }
 
   return {
     root,
@@ -550,6 +671,7 @@ export async function scanCodebase(
     nodes,
     edges,
     analysis: analysisResult,
+    indexHits,
   };
 }
 
@@ -564,7 +686,8 @@ export function renderMapSummary(map: CodebaseMap): string {
     `# Codebase Map — ${map.root}`,
     `files=${map.fileCount} (ast=${map.astFiles}) lines=${map.totalLines} ` +
       `symbols=${map.nodes.filter((n) => n.kind === "symbol").length} ` +
-      `edges=${map.edges.length} communities=${map.analysis.communityCount} langs=[${langs}]`,
+      `edges=${map.edges.length} communities=${map.analysis.communityCount} langs=[${langs}]` +
+      (map.indexHits ? ` index=${map.indexHits}/${map.fileCount} reused` : ""),
     ``,
     `## Analysis`,
   ];
@@ -578,6 +701,21 @@ export function renderMapSummary(map: CodebaseMap): string {
   }
   if (map.analysis.cycles.length) {
     for (const c of map.analysis.cycles.slice(0, 5)) lines.push(`- Cycle: ${c.join(" → ")}`);
+  }
+  if (map.analysis.hotspots?.length) {
+    lines.push(
+      `- Hotspots (commits × lines, last ${map.analysis.commitsScanned} commits): ` +
+        map.analysis.hotspots
+          .slice(0, 5)
+          .map((h) => `${h.file}(${h.commits}c×${h.lines}L)`)
+          .join(", "),
+    );
+  }
+  for (const c of (map.analysis.coChange ?? []).slice(0, 5)) {
+    lines.push(
+      `- Co-change: ${c.a} ⇄ ${c.b} (${c.together} commits, ${Math.round(c.strength * 100)}%)` +
+        (c.hidden ? " — no import/call between them" : ""),
+    );
   }
 
   lines.push(``, `## Files`);
